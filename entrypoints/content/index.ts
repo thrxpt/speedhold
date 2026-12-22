@@ -2,6 +2,7 @@ import "@/assets/style.css";
 import "@fontsource-variable/outfit/wght.css";
 import { createApp, h, reactive, shallowRef } from "vue";
 
+import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
 import { resolveVideo } from "@/utils/video-resolver";
 
 import App from "./App.vue";
@@ -38,6 +39,9 @@ export default defineContentScript({
     );
 
     const position = shallowRef<{ x: number; y: number } | null>(null);
+    const gestureSpeed = shallowRef<number | null>(null);
+    const getEffectiveSpeed = () => gestureSpeed.value ?? settings.playbackSpeed;
+    const wheelStepper = createWheelStepper();
     let indicatorMount: Promise<void> | undefined;
     const mountIndicator = async () => {
       const ui = await createShadowRootUi(ctx, {
@@ -46,7 +50,7 @@ export default defineContentScript({
         anchor: document.documentElement,
         onMount(container) {
           const app = createApp({
-            render: () => h(App, { speed: settings.playbackSpeed, position: position.value }),
+            render: () => h(App, { speed: getEffectiveSpeed(), position: position.value }),
           });
           app.mount(container);
           return app;
@@ -60,7 +64,7 @@ export default defineContentScript({
 
     const override = createPlaybackOverride({
       resolveVideo: () => resolveVideo(),
-      getSpeed: () => settings.playbackSpeed,
+      getSpeed: getEffectiveSpeed,
       onVideo(video) {
         if (!video || !settings.showIndicator) {
           position.value = null;
@@ -91,6 +95,8 @@ export default defineContentScript({
     };
     const stopGesture = () => {
       heldKey = undefined;
+      gestureSpeed.value = null;
+      wheelStepper.reset();
       override.stop();
     };
     ctx.onInvalidated(
@@ -106,27 +112,49 @@ export default defineContentScript({
       (event) => {
         if (isSiteDisabled) return;
 
-        if (event.code !== heldKey) {
-          if (
-            event.code !== settings.keybind ||
-            event.repeat ||
-            heldKey !== undefined ||
-            event.isComposing
-          )
+        if (heldKey !== undefined) {
+          if (event.code === heldKey) {
+            consumeShortcut(event);
             return;
+          }
 
-          const hasModifier = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
-          if (hasModifier && !event.getModifierState(event.key)) return;
-
-          if (isEditableTarget(event)) return;
-
-          if (!override.start()) return;
-          heldKey = event.code;
+          const direction = getKeyStepDirection(event.code);
+          if (direction !== 0) {
+            gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+            consumeShortcut(event);
+          }
+          return;
         }
+
+        if (event.code !== settings.keybind || event.repeat || event.isComposing) return;
+
+        const hasModifier = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
+        if (hasModifier && !event.getModifierState(event.key)) return;
+
+        if (isEditableTarget(event)) return;
+
+        if (!override.start()) return;
+        heldKey = event.code;
 
         consumeShortcut(event);
       },
       { capture: true },
+    );
+    ctx.addEventListener(
+      window,
+      "wheel",
+      (event) => {
+        if (heldKey === undefined || isSiteDisabled) return;
+
+        event.preventDefault();
+        event.stopImmediatePropagation();
+
+        const direction = wheelStepper.consume(event);
+        if (direction !== 0) {
+          gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+        }
+      },
+      { capture: true, passive: false },
     );
     ctx.addEventListener(
       window,
