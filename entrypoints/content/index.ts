@@ -8,13 +8,15 @@ export default defineContentScript({
   matches: ["<all_urls>"],
   cssInjectionMode: "ui",
   async main(ctx) {
-    const [playbackSpeed, keybind, showIndicator] = await Promise.all([
+    const [playbackSpeed, keybind, showIndicator, disabledHosts] = await Promise.all([
       playbackSpeedStorage.getValue(),
       keybindStorage.getValue(),
       showIndicatorStorage.getValue(),
+      disabledHostsStorage.getValue(),
     ]);
     if (ctx.isInvalid) return;
 
+    let isSiteDisabled = isHostDisabled(disabledHosts, location.hostname);
     const settings = reactive({ playbackSpeed, keybind, showIndicator });
     ctx.onInvalidated(
       playbackSpeedStorage.watch((speed) => {
@@ -88,11 +90,19 @@ export default defineContentScript({
       heldKey = undefined;
       override.stop();
     };
+    ctx.onInvalidated(
+      disabledHostsStorage.watch((hosts) => {
+        isSiteDisabled = isHostDisabled(hosts, location.hostname);
+        if (isSiteDisabled) stopGesture();
+      }),
+    );
 
     ctx.addEventListener(
       window,
       "keydown",
       (event) => {
+        if (isSiteDisabled) return;
+
         if (event.code !== heldKey) {
           if (
             event.code !== settings.keybind ||
@@ -105,12 +115,7 @@ export default defineContentScript({
           const hasModifier = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
           if (hasModifier && !event.getModifierState(event.key)) return;
 
-          const target = event.composedPath()[0];
-          if (
-            target instanceof HTMLElement &&
-            (target.closest("input, textarea, select") || target.isContentEditable)
-          )
-            return;
+          if (isEditableTarget(event)) return;
 
           if (!override.start()) return;
           heldKey = event.code;
