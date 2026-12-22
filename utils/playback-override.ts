@@ -58,7 +58,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     const continuingBoost = previous?.video === video && previous.rate === speed;
     const bufferSeconds = continuingBoost ? BOOST_MIN_BUFFER_SECONDS : BOOST_RESUME_BUFFER_SECONDS;
     const canApplySpeed =
-      speed <= Math.max(1, baseRate) || hasBufferedPlayback(video, speed * bufferSeconds);
+      speed > baseRate && (speed <= 1 || hasBufferedPlayback(video, speed * bufferSeconds));
     const rate = canApplySpeed ? speed : baseRate;
     if (video.playbackRate !== rate) video.playbackRate = rate;
 
@@ -73,15 +73,19 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
 
     if (gesture.phase === "active" || now >= gesture.readyAt) {
       const video = deps.resolveVideo();
-      if (gesture.phase === "pending" && video) {
-        gesture = {
-          phase: "active",
-          initialVideo: video,
-          wasPaused: video.paused,
-          playback: null,
-          frameId: gesture.frameId,
-        };
-        if (gesture.wasPaused) void video.play().catch(() => {});
+      if (gesture.phase === "pending") {
+        if (video && deps.getSpeed() > video.playbackRate) {
+          gesture = {
+            phase: "active",
+            initialVideo: video,
+            wasPaused: video.paused,
+            playback: null,
+            frameId: gesture.frameId,
+          };
+          if (gesture.wasPaused) void video.play().catch(() => {});
+        } else {
+          deps.onVideo(null);
+        }
       }
 
       if (gesture.phase === "active") applyRate(gesture, video);
