@@ -187,13 +187,13 @@ function formatParsedKeybind(
 ): string {
   const parts = collectModifierDisplay(parsed, platform, mode);
   parts.push(formatKeyCode(parsed.code, platform, mode));
-  return parts.join(" + ");
+  return parts.join(mode === "symbol" ? " " : " + ");
 }
 
 function formatModifierPreview(flags: Readonly<ModifierFlags>, platform: KeybindPlatform): string {
   const labels = collectModifierDisplay(flags, platform, "symbol");
   labels.push("...");
-  return labels.join(" + ");
+  return labels.join(" ");
 }
 
 function flagsFromHeldModifiers(heldModifiers: ReadonlySet<string>): ModifierFlags {

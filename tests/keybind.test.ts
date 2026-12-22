@@ -290,11 +290,11 @@ describe("formatKeybind", () => {
     assert.equal(formatKeybind("AltRight", "mac"), "R ⌥");
     assert.equal(formatKeybind("MetaLeft", "mac"), "L ⌘");
     assert.equal(formatKeybind("MetaRight", "mac"), "R ⌘");
-    assert.equal(formatKeybind("Shift+KeyS", "mac"), "⇧ + S");
-    assert.equal(formatKeybind("Alt+KeyS", "mac"), "⌥ + S");
-    assert.equal(formatKeybind("Ctrl+Alt+Space", "mac"), "⌃ + ⌥ + ␣");
-    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK", "mac"), "⌃ + ⌥ + ⇧ + ⌘ + K");
-    assert.equal(formatKeybind("Ctrl+ShiftLeft", "mac"), "⌃ + L ⇧");
+    assert.equal(formatKeybind("Shift+KeyS", "mac"), "⇧ S");
+    assert.equal(formatKeybind("Alt+KeyS", "mac"), "⌥ S");
+    assert.equal(formatKeybind("Ctrl+Alt+Space", "mac"), "⌃ ⌥ ␣");
+    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK", "mac"), "⌃ ⌥ ⇧ ⌘ K");
+    assert.equal(formatKeybind("Ctrl+ShiftLeft", "mac"), "⌃ L ⇧");
   });
 
   test("formats windows platform modifier symbols and combos", () => {
@@ -303,8 +303,8 @@ describe("formatKeybind", () => {
     assert.equal(formatKeybind("MetaRight", "windows"), "R ⊞");
     assert.equal(formatKeybind("ShiftLeft", "windows"), "L ⇧");
     assert.equal(formatKeybind("ControlLeft", "windows"), "L Ctrl");
-    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK", "windows"), "Ctrl + Alt + ⇧ + ⊞ + K");
-    assert.equal(formatKeybind("Ctrl+Alt+Space", "windows"), "Ctrl + Alt + ␣");
+    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK", "windows"), "Ctrl Alt ⇧ ⊞ K");
+    assert.equal(formatKeybind("Ctrl+Alt+Space", "windows"), "Ctrl Alt ␣");
   });
 
   test("formats default other platform modifier symbols and combos", () => {
@@ -312,9 +312,9 @@ describe("formatKeybind", () => {
     assert.equal(formatKeybind("ShiftLeft"), "L ⇧");
     assert.equal(formatKeybind("AltLeft"), "L Alt");
     assert.equal(formatKeybind("ControlLeft"), "L Ctrl");
-    assert.equal(formatKeybind("Shift+KeyS"), "⇧ + S");
-    assert.equal(formatKeybind("Ctrl+Alt+Space"), "Ctrl + Alt + ␣");
-    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK"), "Ctrl + Alt + ⇧ + Meta + K");
+    assert.equal(formatKeybind("Shift+KeyS"), "⇧ S");
+    assert.equal(formatKeybind("Ctrl+Alt+Space"), "Ctrl Alt ␣");
+    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK"), "Ctrl Alt ⇧ Meta K");
   });
 
   test("falls back to raw text for unknown or invalid values", () => {
@@ -368,7 +368,7 @@ describe("createKeybindRecorder", () => {
     const comboRecorder = createKeybindRecorder();
     assert.deepEqual(comboRecorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "⇧ + ...",
+      preview: "⇧ ...",
     });
     assert.deepEqual(comboRecorder.onKeyDown(keyEvent("Escape", { shiftKey: true })), {
       status: "cancelled",
@@ -380,9 +380,9 @@ describe("createKeybindRecorder", () => {
     const recorder = createKeybindRecorder();
     assert.deepEqual(recorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "⇧ + ...",
+      preview: "⇧ ...",
     });
-    assert.equal(recorder.getPreview(), "⇧ + ...");
+    assert.equal(recorder.getPreview(), "⇧ ...");
     assert.deepEqual(recorder.onKeyDown(keyEvent("KeyS", { shiftKey: true })), {
       status: "committed",
       keybind: "Shift+KeyS",
@@ -397,7 +397,7 @@ describe("createKeybindRecorder", () => {
     const recorder = createKeybindRecorder();
     assert.deepEqual(recorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "⇧ + ...",
+      preview: "⇧ ...",
     });
     assert.deepEqual(recorder.onKeyUp(keyEvent("ShiftLeft")), {
       status: "committed",
@@ -409,18 +409,18 @@ describe("createKeybindRecorder", () => {
     const recorder = createKeybindRecorder();
     assert.deepEqual(recorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "⇧ + ...",
+      preview: "⇧ ...",
     });
     assert.deepEqual(
       recorder.onKeyDown(keyEvent("ControlLeft", { shiftKey: true, ctrlKey: true })),
       {
         status: "recording",
-        preview: "Ctrl + ⇧ + ...",
+        preview: "Ctrl ⇧ ...",
       },
     );
     assert.deepEqual(recorder.onKeyUp(keyEvent("ShiftLeft", { ctrlKey: true })), {
       status: "recording",
-      preview: "Ctrl + ...",
+      preview: "Ctrl ...",
     });
     assert.deepEqual(recorder.onKeyDown(keyEvent("KeyS", { ctrlKey: true })), {
       status: "committed",
@@ -442,25 +442,25 @@ describe("createKeybindRecorder", () => {
     const comboRecorder = createKeybindRecorder("mac");
     assert.deepEqual(comboRecorder.onKeyDown(keyEvent("AltLeft", { altKey: true })), {
       status: "recording",
-      preview: "⌥ + ...",
+      preview: "⌥ ...",
     });
     assert.deepEqual(
       comboRecorder.onKeyDown(keyEvent("ControlLeft", { altKey: true, ctrlKey: true })),
       {
         status: "recording",
-        preview: "⌃ + ⌥ + ...",
+        preview: "⌃ ⌥ ...",
       },
     );
     assert.deepEqual(
       comboRecorder.onKeyDown(keyEvent("MetaLeft", { altKey: true, ctrlKey: true, metaKey: true })),
       {
         status: "recording",
-        preview: "⌃ + ⌥ + ⌘ + ...",
+        preview: "⌃ ⌥ ⌘ ...",
       },
     );
     assert.deepEqual(comboRecorder.onKeyUp(keyEvent("AltLeft", { ctrlKey: true, metaKey: true })), {
       status: "recording",
-      preview: "⌃ + ⌘ + ...",
+      preview: "⌃ ⌘ ...",
     });
     assert.deepEqual(comboRecorder.onKeyDown(keyEvent("KeyS", { ctrlKey: true, metaKey: true })), {
       status: "committed",
@@ -470,7 +470,7 @@ describe("createKeybindRecorder", () => {
     const tapRecorder = createKeybindRecorder("mac");
     assert.deepEqual(tapRecorder.onKeyDown(keyEvent("AltLeft", { altKey: true })), {
       status: "recording",
-      preview: "⌥ + ...",
+      preview: "⌥ ...",
     });
     assert.deepEqual(tapRecorder.onKeyUp(keyEvent("AltLeft")), {
       status: "committed",
@@ -482,7 +482,7 @@ describe("createKeybindRecorder", () => {
     const recorder = createKeybindRecorder("windows");
     assert.deepEqual(recorder.onKeyDown(keyEvent("MetaLeft", { metaKey: true })), {
       status: "recording",
-      preview: "⊞ + ...",
+      preview: "⊞ ...",
     });
     assert.deepEqual(recorder.onKeyDown(keyEvent("KeyS", { metaKey: true })), {
       status: "committed",
