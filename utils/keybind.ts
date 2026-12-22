@@ -26,7 +26,11 @@ export interface KeyEventLike {
 }
 
 export type RecorderResult =
-  | { readonly status: "recording"; readonly preview: string }
+  | {
+      readonly status: "recording";
+      readonly preview: string;
+      readonly previewParts: readonly string[];
+    }
   | { readonly status: "committed"; readonly keybind: string }
   | { readonly status: "cancelled" };
 
@@ -35,6 +39,7 @@ export interface KeybindRecorder {
   onKeyUp(event: KeyEventLike): RecorderResult;
   cancel(): RecorderResult;
   getPreview(): string;
+  getPreviewParts(): readonly string[];
 }
 
 const MODIFIER_ORDER = [
@@ -180,20 +185,22 @@ function formatKeyCode(code: string, platform: KeybindPlatform, mode: DisplayMod
   return code;
 }
 
-function formatParsedKeybind(
+function formatParsedKeybindParts(
   parsed: Keybind,
   platform: KeybindPlatform,
   mode: DisplayMode,
-): string {
-  const parts = collectModifierDisplay(parsed, platform, mode);
-  parts.push(formatKeyCode(parsed.code, platform, mode));
-  return parts.join(mode === "symbol" ? " " : " + ");
+): string[] {
+  return [
+    ...collectModifierDisplay(parsed, platform, mode),
+    formatKeyCode(parsed.code, platform, mode),
+  ];
 }
 
-function formatModifierPreview(flags: Readonly<ModifierFlags>, platform: KeybindPlatform): string {
-  const labels = collectModifierDisplay(flags, platform, "symbol");
-  labels.push("...");
-  return labels.join(" ");
+function formatModifierPreviewParts(
+  flags: Readonly<ModifierFlags>,
+  platform: KeybindPlatform,
+): string[] {
+  return [...collectModifierDisplay(flags, platform, "symbol"), "..."];
 }
 
 function flagsFromHeldModifiers(heldModifiers: ReadonlySet<string>): ModifierFlags {
@@ -300,34 +307,44 @@ export function isKeybindRelease(event: KeyEventLike, keybind: Keybind): boolean
   return isKeybindKey(event, keybind);
 }
 
-export function formatKeybind(raw: string, platform: KeybindPlatform = "other"): string {
+export function formatKeybindParts(raw: string, platform: KeybindPlatform = "other"): string[] {
   const parsed = parseKeybind(raw);
-  if (!parsed) return raw;
-  return formatParsedKeybind(parsed, platform, "symbol");
+  if (!parsed) return raw.length > 0 ? [raw] : [];
+  return formatParsedKeybindParts(parsed, platform, "symbol");
+}
+
+export function formatKeybind(raw: string, platform: KeybindPlatform = "other"): string {
+  return formatKeybindParts(raw, platform).join(" ");
 }
 
 export function formatKeybindDescription(raw: string, platform: KeybindPlatform = "other"): string {
   const parsed = parseKeybind(raw);
   if (!parsed) return raw;
-  return formatParsedKeybind(parsed, platform, "name");
+  return formatParsedKeybindParts(parsed, platform, "name").join(" + ");
 }
 
 export function createKeybindRecorder(platform: KeybindPlatform = "other"): KeybindRecorder {
   const heldModifiers = new Set<string>();
-  let preview = "...";
+  let previewParts: readonly string[] = ["..."];
   let terminalResult: RecorderResult | undefined;
+
+  const recordingResult = (): RecorderResult => ({
+    status: "recording",
+    preview: previewParts.join(" "),
+    previewParts,
+  });
 
   const cancel = (): RecorderResult => {
     if (terminalResult) return terminalResult;
     heldModifiers.clear();
-    preview = "...";
+    previewParts = ["..."];
     terminalResult = { status: "cancelled" };
     return terminalResult;
   };
 
   const onKeyDown = (event: KeyEventLike): RecorderResult => {
     if (terminalResult) return terminalResult;
-    if (!event.code || event.code === "Unidentified") return { status: "recording", preview };
+    if (!event.code || event.code === "Unidentified") return recordingResult();
     if (event.code === "Escape") return cancel();
 
     if (isModifierCode(event.code)) {
@@ -336,8 +353,8 @@ export function createKeybindRecorder(platform: KeybindPlatform = "other"): Keyb
       for (const { flag, eventKey } of MODIFIER_ORDER) {
         if (event[eventKey]) flags[flag] = true;
       }
-      preview = formatModifierPreview(flags, platform);
-      return { status: "recording", preview };
+      previewParts = formatModifierPreviewParts(flags, platform);
+      return recordingResult();
     }
 
     const keybind = serializeKeybind({
@@ -355,7 +372,7 @@ export function createKeybindRecorder(platform: KeybindPlatform = "other"): Keyb
   const onKeyUp = (event: KeyEventLike): RecorderResult => {
     if (terminalResult) return terminalResult;
     if (!isModifierCode(event.code) || !heldModifiers.has(event.code)) {
-      return { status: "recording", preview };
+      return recordingResult();
     }
 
     heldModifiers.delete(event.code);
@@ -371,14 +388,15 @@ export function createKeybindRecorder(platform: KeybindPlatform = "other"): Keyb
       return terminalResult;
     }
 
-    preview = formatModifierPreview(flagsFromHeldModifiers(heldModifiers), platform);
-    return { status: "recording", preview };
+    previewParts = formatModifierPreviewParts(flagsFromHeldModifiers(heldModifiers), platform);
+    return recordingResult();
   };
 
   return {
     onKeyDown,
     onKeyUp,
     cancel,
-    getPreview: () => preview,
+    getPreview: () => previewParts.join(" "),
+    getPreviewParts: () => previewParts,
   };
 }
