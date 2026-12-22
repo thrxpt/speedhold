@@ -17,7 +17,7 @@ The rAF-driven loop inside the Playback Override that re-asserts `playbackRate` 
 _Avoid_: tick loop, watchdog.
 
 **Resolve**:
-Looking up the current `<video>` node on demand (re-resolved per enforce tick), so the override survives SPA node swaps.
+Looking up the current `<video>` node on demand (re-resolved per enforce tick), so the override survives SPA node swaps. Lives at `utils/video-resolver.ts`.
 _Avoid_: query, find, capture.
 
 **Indicator**:
