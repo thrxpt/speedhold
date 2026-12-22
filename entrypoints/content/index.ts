@@ -11,6 +11,9 @@ export default defineContentScript({
   allFrames: true,
   cssInjectionMode: "ui",
   async main(ctx) {
+    await ensureSettingsMigrated();
+    if (ctx.isInvalid) return;
+
     const [playbackSpeed, keybind, showIndicator, disabledHosts] = await Promise.all([
       playbackSpeedStorage.getValue(),
       keybindStorage.getValue(),
