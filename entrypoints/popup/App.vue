@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import { Minus, Plus, RotateCcw } from "@lucide/vue";
+import NumberFlow from "@number-flow/vue";
 
 import {
   createKeybindRecorder,
@@ -9,6 +10,12 @@ import {
   type KeybindRecorder,
   type RecorderResult,
 } from "@/utils/keybind";
+import {
+  POPUP_SPEED_TIMING,
+  SPEED_NUMBER_FORMAT,
+  SPEED_NUMBER_LOCALE,
+  SPEED_OPACITY_TIMING,
+} from "@/utils/speed-number";
 
 const platform = detectKeybindPlatform();
 const speed = ref(DEFAULT_CONFIG.playbackSpeed);
@@ -19,7 +26,7 @@ const currentHost = ref<string | null>(null);
 const isRecording = ref(false);
 const recordingPreviewParts = ref<readonly string[]>(["..."]);
 let recorder: KeybindRecorder | null = null;
-let isHydrating = true;
+const isHydrating = ref(true);
 let unwatchDisabledHosts: (() => void) | undefined;
 
 const formattedKeybindParts = computed(() => formatKeybindParts(keybind.value, platform));
@@ -58,7 +65,7 @@ onMounted(async () => {
     currentHost.value = extractHostFromUrl(tabs[0]?.url);
   } finally {
     await nextTick();
-    isHydrating = false;
+    isHydrating.value = false;
   }
 });
 
@@ -68,15 +75,15 @@ onUnmounted(() => {
 });
 
 watch(speed, (newVal) => {
-  if (!isHydrating) playbackSpeedStorage.setValue(newVal);
+  if (!isHydrating.value) playbackSpeedStorage.setValue(newVal);
 });
 
 watch(keybind, (newVal) => {
-  if (!isHydrating) keybindStorage.setValue(newVal);
+  if (!isHydrating.value) keybindStorage.setValue(newVal);
 });
 
 watch(showIndicator, (newVal) => {
-  if (!isHydrating) showIndicatorStorage.setValue(newVal);
+  if (!isHydrating.value) showIndicatorStorage.setValue(newVal);
 });
 
 const handleSiteToggle = async (event: Event) => {
@@ -176,8 +183,18 @@ const setPreset = (val: number) => {
     <main class="content">
       <div class="speed-section">
         <div class="speed-display">
-          <span class="speed-number">{{ speed.toFixed(1) }}</span>
-          <span class="speed-unit">×</span>
+          <NumberFlow
+            class="speed-number"
+            :value="speed"
+            suffix="×"
+            :locales="SPEED_NUMBER_LOCALE"
+            :format="SPEED_NUMBER_FORMAT"
+            :animated="!isHydrating"
+            :transform-timing="POPUP_SPEED_TIMING"
+            :spin-timing="POPUP_SPEED_TIMING"
+            :opacity-timing="SPEED_OPACITY_TIMING"
+            will-change
+          />
         </div>
 
         <div class="slider-wrapper">
@@ -311,6 +328,8 @@ h1 {
 }
 
 .speed-display {
+  display: flex;
+  justify-content: center;
   margin-bottom: 16px;
 }
 
@@ -318,9 +337,12 @@ h1 {
   font-size: 48px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
+  --number-flow-mask-height: 0.2em;
+  --number-flow-mask-width: 0.2em;
+  margin-block: -4px;
 }
 
-.speed-unit {
+.speed-number::part(suffix) {
   font-size: 40px;
   font-weight: 800;
   color: var(--text-dim);
