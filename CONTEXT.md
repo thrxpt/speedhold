@@ -25,5 +25,5 @@ The overlay shown over the video while a gesture is active. Vue-owned; reads the
 _Avoid_: badge, overlay, HUD.
 
 **Settings**:
-The live, persisted user config — speed, keybind, indicator visibility. Backed by WXT storage.
+The live, persisted user config — speed, keybind, indicator visibility, and disabled hosts. Backed by WXT storage.
 _Avoid_: config, options, preferences.
