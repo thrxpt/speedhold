@@ -1,14 +1,28 @@
 <script lang="ts" setup>
 import { Minus, Plus, RotateCcw } from "@lucide/vue";
 
+import {
+  createKeybindRecorder,
+  formatKeybind,
+  type KeybindRecorder,
+  type RecorderResult,
+} from "@/utils/keybind";
+
 const speed = ref(DEFAULT_CONFIG.playbackSpeed);
 const keybind = ref(DEFAULT_CONFIG.keybind);
 const showIndicator = ref(DEFAULT_CONFIG.showIndicator);
 const disabledHosts = ref<string[]>([...DEFAULT_CONFIG.disabledHosts]);
 const currentHost = ref<string | null>(null);
 const isRecording = ref(false);
+const recordingPreview = ref("...");
+let recorder: KeybindRecorder | null = null;
 let isHydrating = true;
 let unwatchDisabledHosts: (() => void) | undefined;
+
+const formattedKeybind = computed(() => formatKeybind(keybind.value));
+const keybindLabel = computed(() =>
+  isRecording.value ? recordingPreview.value : formattedKeybind.value,
+);
 
 const isEnabledOnSite = computed(
   () => currentHost.value !== null && !isHostDisabled(disabledHosts.value, currentHost.value),
@@ -41,6 +55,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  stopRecording();
   unwatchDisabledHosts?.();
 });
 
@@ -64,21 +79,59 @@ const handleSiteToggle = async (event: Event) => {
   await disabledHostsStorage.setValue(nextHosts);
 };
 
-const startRecording = () => {
-  isRecording.value = true;
-  window.addEventListener("keydown", handleKeydown, { once: true });
-};
-
-const handleKeydown = (e: KeyboardEvent) => {
-  e.preventDefault();
-  if (e.code !== "Escape") {
-    keybind.value = e.code;
-  }
+const stopRecording = () => {
+  recorder?.cancel();
+  recorder = null;
   isRecording.value = false;
+  recordingPreview.value = "...";
+  window.removeEventListener("keydown", handleKeydown);
+  window.removeEventListener("keyup", handleKeyup);
+  window.removeEventListener("blur", handleBlur);
 };
 
-const formatKey = (code: string) => {
-  return code.replace("Key", "").replace("Digit", "");
+const applyRecorderResult = (result: RecorderResult) => {
+  if (result.status === "recording") {
+    recordingPreview.value = result.preview;
+    return;
+  }
+  if (result.status === "committed") {
+    keybind.value = result.keybind;
+  }
+  stopRecording();
+};
+
+const handleKeydown = (event: KeyboardEvent) => {
+  if (!recorder || event.isComposing) return;
+  event.preventDefault();
+  event.stopPropagation();
+  applyRecorderResult(recorder.onKeyDown(event));
+};
+
+const handleKeyup = (event: KeyboardEvent) => {
+  if (!recorder) return;
+  event.preventDefault();
+  event.stopPropagation();
+  applyRecorderResult(recorder.onKeyUp(event));
+};
+
+const handleBlur = () => {
+  stopRecording();
+};
+
+const startRecording = (event: MouseEvent) => {
+  if (isRecording.value) {
+    stopRecording();
+    return;
+  }
+  if (event.currentTarget instanceof HTMLElement) {
+    event.currentTarget.blur();
+  }
+  recorder = createKeybindRecorder();
+  isRecording.value = true;
+  recordingPreview.value = recorder.getPreview();
+  window.addEventListener("keydown", handleKeydown);
+  window.addEventListener("keyup", handleKeyup);
+  window.addEventListener("blur", handleBlur);
 };
 
 const adjustSpeed = (delta: number) => {
@@ -89,6 +142,7 @@ const adjustSpeed = (delta: number) => {
 };
 
 const resetToDefaults = () => {
+  stopRecording();
   speed.value = DEFAULT_CONFIG.playbackSpeed;
   keybind.value = DEFAULT_CONFIG.keybind;
   showIndicator.value = DEFAULT_CONFIG.showIndicator;
@@ -157,8 +211,12 @@ const setPreset = (val: number) => {
       <div class="settings-grid">
         <div class="setting-row">
           <span class="label">Keybind</span>
-          <button @click="startRecording" :class="['keybind', { recording: isRecording }]">
-            {{ isRecording ? "..." : formatKey(keybind) }}
+          <button
+            @click="startRecording"
+            :class="['keybind', { recording: isRecording }]"
+            :title="keybindLabel"
+          >
+            {{ keybindLabel }}
           </button>
         </div>
 
@@ -356,12 +414,14 @@ h1 {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
 }
 
 .label {
   font-size: 12px;
   color: var(--text-dim);
   font-weight: 500;
+  flex-shrink: 0;
 }
 
 .keybind {
@@ -370,11 +430,16 @@ h1 {
   color: var(--text);
   padding: 4px 12px;
   border-radius: 6px;
+  font-family: "Outfit Variable", sans-serif;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   min-width: 40px;
+  max-width: 170px;
   text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .keybind.recording {
