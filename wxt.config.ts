@@ -5,7 +5,7 @@ export default defineConfig({
   modules: ["@wxt-dev/module-vue", "@wxt-dev/auto-icons"],
   manifest: {
     name: "SpeedHold: Hold to Speed Up",
-    permissions: ["storage"],
+    permissions: ["storage", "activeTab"],
     browser_specific_settings: {
       gecko: {
         data_collection_permissions: {
