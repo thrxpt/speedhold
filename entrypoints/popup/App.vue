@@ -3,11 +3,14 @@ import { Minus, Plus, RotateCcw } from "@lucide/vue";
 
 import {
   createKeybindRecorder,
+  detectKeybindPlatform,
   formatKeybind,
+  formatKeybindDescription,
   type KeybindRecorder,
   type RecorderResult,
 } from "@/utils/keybind";
 
+const platform = detectKeybindPlatform();
 const speed = ref(DEFAULT_CONFIG.playbackSpeed);
 const keybind = ref(DEFAULT_CONFIG.keybind);
 const showIndicator = ref(DEFAULT_CONFIG.showIndicator);
@@ -19,9 +22,14 @@ let recorder: KeybindRecorder | null = null;
 let isHydrating = true;
 let unwatchDisabledHosts: (() => void) | undefined;
 
-const formattedKeybind = computed(() => formatKeybind(keybind.value));
+const formattedKeybind = computed(() => formatKeybind(keybind.value, platform));
 const keybindLabel = computed(() =>
   isRecording.value ? recordingPreview.value : formattedKeybind.value,
+);
+const keybindTitle = computed(() =>
+  isRecording.value
+    ? "Press a keybind, or Esc to cancel"
+    : formatKeybindDescription(keybind.value, platform),
 );
 
 const isEnabledOnSite = computed(
@@ -126,7 +134,7 @@ const startRecording = (event: MouseEvent) => {
   if (event.currentTarget instanceof HTMLElement) {
     event.currentTarget.blur();
   }
-  recorder = createKeybindRecorder();
+  recorder = createKeybindRecorder(platform);
   isRecording.value = true;
   recordingPreview.value = recorder.getPreview();
   window.addEventListener("keydown", handleKeydown);
@@ -214,7 +222,8 @@ const setPreset = (val: number) => {
           <button
             @click="startRecording"
             :class="['keybind', { recording: isRecording }]"
-            :title="keybindLabel"
+            :title="keybindTitle"
+            :aria-label="keybindTitle"
           >
             {{ keybindLabel }}
           </button>
@@ -430,7 +439,11 @@ h1 {
   color: var(--text);
   padding: 4px 12px;
   border-radius: 6px;
-  font-family: "Outfit Variable", sans-serif;
+  font-family:
+    "Outfit Variable",
+    system-ui,
+    -apple-system,
+    sans-serif;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
