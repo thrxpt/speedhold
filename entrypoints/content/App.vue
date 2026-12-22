@@ -1,6 +1,8 @@
 <script lang="ts" setup>
 import { FastForward } from "@lucide/vue";
 
+import SpeedNumber from "./SpeedNumber.vue";
+
 defineProps<{
   speed: number;
   position: { x: number; y: number } | null;
@@ -33,7 +35,9 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
     aria-hidden="true"
   >
     <div class="box">
-      <div class="speed">{{ speed.toFixed(1) }}<span>×</span></div>
+      <div class="speed">
+        <SpeedNumber class="speed-number" :value="speed" suffix="×" will-change />
+      </div>
       <FastForward :size="16" fill="var(--text)" strokeWidth="0" />
     </div>
   </div>
@@ -92,16 +96,24 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
 }
 
 .speed {
+  display: inline-flex;
+  align-items: center;
   color: var(--text);
   font-size: 20px;
   font-weight: 800;
   font-family: "Outfit Variable", sans-serif;
   font-variant-numeric: tabular-nums;
+}
 
-  span {
-    font-size: 18px;
-    color: var(--text-dim);
-    margin-left: 1px;
-  }
+.speed-number {
+  --number-flow-mask-height: 0.2em;
+  --number-flow-mask-width: 0.2em;
+  margin-block: -2px;
+}
+
+.speed-number::part(suffix) {
+  font-size: 18px;
+  color: var(--text-dim);
+  margin-left: 1px;
 }
 </style>
