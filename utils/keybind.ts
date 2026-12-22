@@ -1,5 +1,13 @@
 export type ModifierFlag = "ctrl" | "alt" | "shift" | "meta";
 
+export type KeybindPlatform = "mac" | "windows" | "other";
+
+export interface PlatformSource {
+  readonly userAgentData?: { readonly platform?: string };
+  readonly platform?: string;
+  readonly userAgent?: string;
+}
+
 export interface Keybind {
   readonly code: string;
   readonly ctrl: boolean;
@@ -30,21 +38,26 @@ export interface KeybindRecorder {
 }
 
 const MODIFIER_ORDER = [
-  { flag: "ctrl", label: "Ctrl", eventKey: "ctrlKey" },
-  { flag: "alt", label: "Alt", eventKey: "altKey" },
-  { flag: "shift", label: "Shift", eventKey: "shiftKey" },
-  { flag: "meta", label: "Meta", eventKey: "metaKey" },
+  { flag: "ctrl", token: "Ctrl", eventKey: "ctrlKey" },
+  { flag: "alt", token: "Alt", eventKey: "altKey" },
+  { flag: "shift", token: "Shift", eventKey: "shiftKey" },
+  { flag: "meta", token: "Meta", eventKey: "metaKey" },
 ] as const;
 
-const MODIFIER_CODE_TO_FLAG = new Map<string, ModifierFlag>([
-  ["ControlLeft", "ctrl"],
-  ["ControlRight", "ctrl"],
-  ["AltLeft", "alt"],
-  ["AltRight", "alt"],
-  ["ShiftLeft", "shift"],
-  ["ShiftRight", "shift"],
-  ["MetaLeft", "meta"],
-  ["MetaRight", "meta"],
+interface ModifierCodeInfo {
+  readonly flag: ModifierFlag;
+  readonly side: "left" | "right";
+}
+
+const MODIFIER_CODE_INFO = new Map<string, ModifierCodeInfo>([
+  ["ControlLeft", { flag: "ctrl", side: "left" }],
+  ["ControlRight", { flag: "ctrl", side: "right" }],
+  ["AltLeft", { flag: "alt", side: "left" }],
+  ["AltRight", { flag: "alt", side: "right" }],
+  ["ShiftLeft", { flag: "shift", side: "left" }],
+  ["ShiftRight", { flag: "shift", side: "right" }],
+  ["MetaLeft", { flag: "meta", side: "left" }],
+  ["MetaRight", { flag: "meta", side: "right" }],
 ]);
 
 const MODIFIER_TOKEN_TO_FLAG = new Map<string, ModifierFlag>([
@@ -54,34 +67,57 @@ const MODIFIER_TOKEN_TO_FLAG = new Map<string, ModifierFlag>([
   ["meta", "meta"],
 ]);
 
-const CODE_LABELS = new Map<string, string>([
-  ["ArrowUp", "↑"],
-  ["ArrowDown", "↓"],
-  ["ArrowLeft", "←"],
-  ["ArrowRight", "→"],
-  ["Backquote", "`"],
-  ["Minus", "-"],
-  ["Equal", "="],
-  ["BracketLeft", "["],
-  ["BracketRight", "]"],
-  ["Backslash", "\\"],
-  ["Semicolon", ";"],
-  ["Quote", "'"],
-  ["Comma", ","],
-  ["Period", "."],
-  ["Slash", "/"],
-  ["Space", "Space"],
-  ["Tab", "Tab"],
-  ["Enter", "Enter"],
-  ["Backspace", "Backspace"],
-  ["ShiftLeft", "L Shift"],
-  ["ShiftRight", "R Shift"],
-  ["ControlLeft", "L Ctrl"],
-  ["ControlRight", "R Ctrl"],
-  ["AltLeft", "L Alt"],
-  ["AltRight", "R Alt"],
-  ["MetaLeft", "L Meta"],
-  ["MetaRight", "R Meta"],
+interface KeyDisplay {
+  readonly symbol: string;
+  readonly name: string;
+}
+
+type DisplayMode = keyof KeyDisplay;
+
+const PLATFORM_MODIFIER_DISPLAY: Record<KeybindPlatform, Record<ModifierFlag, KeyDisplay>> = {
+  mac: {
+    ctrl: { symbol: "⌃", name: "Control" },
+    alt: { symbol: "⌥", name: "Option" },
+    shift: { symbol: "⇧", name: "Shift" },
+    meta: { symbol: "⌘", name: "Command" },
+  },
+  windows: {
+    ctrl: { symbol: "Ctrl", name: "Ctrl" },
+    alt: { symbol: "Alt", name: "Alt" },
+    shift: { symbol: "⇧", name: "Shift" },
+    meta: { symbol: "⊞", name: "Win" },
+  },
+  other: {
+    ctrl: { symbol: "Ctrl", name: "Ctrl" },
+    alt: { symbol: "Alt", name: "Alt" },
+    shift: { symbol: "⇧", name: "Shift" },
+    meta: { symbol: "Meta", name: "Meta" },
+  },
+};
+
+const CODE_DISPLAY = new Map<string, KeyDisplay>([
+  ["ArrowUp", { symbol: "↑", name: "Up Arrow" }],
+  ["ArrowDown", { symbol: "↓", name: "Down Arrow" }],
+  ["ArrowLeft", { symbol: "←", name: "Left Arrow" }],
+  ["ArrowRight", { symbol: "→", name: "Right Arrow" }],
+  ["Backquote", { symbol: "`", name: "`" }],
+  ["Minus", { symbol: "-", name: "-" }],
+  ["Equal", { symbol: "=", name: "=" }],
+  ["BracketLeft", { symbol: "[", name: "[" }],
+  ["BracketRight", { symbol: "]", name: "]" }],
+  ["Backslash", { symbol: "\\", name: "\\" }],
+  ["Semicolon", { symbol: ";", name: ";" }],
+  ["Quote", { symbol: "'", name: "'" }],
+  ["Comma", { symbol: ",", name: "," }],
+  ["Period", { symbol: ".", name: "." }],
+  ["Slash", { symbol: "/", name: "/" }],
+  ["Space", { symbol: "␣", name: "Space" }],
+  ["Tab", { symbol: "⇥", name: "Tab" }],
+  ["Enter", { symbol: "⏎", name: "Enter" }],
+  ["Backspace", { symbol: "⌫", name: "Backspace" }],
+  ["Delete", { symbol: "⌦", name: "Delete" }],
+  ["CapsLock", { symbol: "⇪", name: "Caps Lock" }],
+  ["Escape", { symbol: "⎋", name: "Escape" }],
 ]);
 
 interface ModifierFlags {
@@ -92,22 +128,48 @@ interface ModifierFlags {
 }
 
 function normalizeKeybind(keybind: Keybind): Keybind {
-  const selfFlag = MODIFIER_CODE_TO_FLAG.get(keybind.code);
+  const selfFlag = MODIFIER_CODE_INFO.get(keybind.code)?.flag;
   if (!selfFlag || !keybind[selfFlag]) return keybind;
   return { ...keybind, [selfFlag]: false };
 }
 
-function collectModifierLabels(flags: Readonly<ModifierFlags>): string[] {
-  const labels: string[] = [];
-  for (const { flag, label } of MODIFIER_ORDER) {
-    if (flags[flag]) labels.push(label);
+function collectModifierTokens(flags: Readonly<ModifierFlags>): string[] {
+  const tokens: string[] = [];
+  for (const { flag, token } of MODIFIER_ORDER) {
+    if (flags[flag]) tokens.push(token);
   }
-  return labels;
+  return tokens;
 }
 
-function formatKeyCode(code: string): string {
-  const mapped = CODE_LABELS.get(code);
-  if (mapped !== undefined) return mapped;
+function collectModifierDisplay(
+  flags: Readonly<ModifierFlags>,
+  platform: KeybindPlatform,
+  mode: DisplayMode,
+): string[] {
+  const displays: string[] = [];
+  for (const { flag } of MODIFIER_ORDER) {
+    if (flags[flag]) displays.push(PLATFORM_MODIFIER_DISPLAY[platform][flag][mode]);
+  }
+  return displays;
+}
+
+function formatKeyCode(code: string, platform: KeybindPlatform, mode: DisplayMode): string {
+  const modifier = MODIFIER_CODE_INFO.get(code);
+  if (modifier) {
+    const display = PLATFORM_MODIFIER_DISPLAY[platform][modifier.flag][mode];
+    const sideLabel =
+      mode === "symbol"
+        ? modifier.side === "left"
+          ? "L"
+          : "R"
+        : modifier.side === "left"
+          ? "Left"
+          : "Right";
+    return `${sideLabel} ${display}`;
+  }
+
+  const mapped = CODE_DISPLAY.get(code);
+  if (mapped !== undefined) return mapped[mode];
 
   const letterMatch = /^Key([A-Z])$/.exec(code);
   if (letterMatch) return letterMatch[1];
@@ -118,8 +180,18 @@ function formatKeyCode(code: string): string {
   return code;
 }
 
-function formatModifierPreview(flags: Readonly<ModifierFlags>): string {
-  const labels = collectModifierLabels(flags);
+function formatParsedKeybind(
+  parsed: Keybind,
+  platform: KeybindPlatform,
+  mode: DisplayMode,
+): string {
+  const parts = collectModifierDisplay(parsed, platform, mode);
+  parts.push(formatKeyCode(parsed.code, platform, mode));
+  return parts.join(" + ");
+}
+
+function formatModifierPreview(flags: Readonly<ModifierFlags>, platform: KeybindPlatform): string {
+  const labels = collectModifierDisplay(flags, platform, "symbol");
   labels.push("...");
   return labels.join(" + ");
 }
@@ -127,14 +199,53 @@ function formatModifierPreview(flags: Readonly<ModifierFlags>): string {
 function flagsFromHeldModifiers(heldModifiers: ReadonlySet<string>): ModifierFlags {
   const flags: ModifierFlags = { ctrl: false, alt: false, shift: false, meta: false };
   for (const code of heldModifiers) {
-    const flag = MODIFIER_CODE_TO_FLAG.get(code);
+    const flag = MODIFIER_CODE_INFO.get(code)?.flag;
     if (flag) flags[flag] = true;
   }
   return flags;
 }
 
+function classifyPlatformString(value: string): KeybindPlatform | null {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (/\bmac/i.test(trimmed)) return "mac";
+  if (/\bwin/i.test(trimmed)) return "windows";
+  return "other";
+}
+
+function classifyUserAgent(userAgent: string): KeybindPlatform {
+  const trimmed = userAgent.trim();
+  if (trimmed.length === 0) return "other";
+  if (/\bwin/i.test(trimmed)) return "windows";
+  if (!/like mac os x/i.test(trimmed) && /\bmac/i.test(trimmed)) return "mac";
+  return "other";
+}
+
+export function detectKeybindPlatform(
+  source: PlatformSource | null = typeof navigator !== "undefined" ? navigator : null,
+): KeybindPlatform {
+  if (!source) return "other";
+
+  const uaPlatform = source.userAgentData?.platform;
+  if (uaPlatform !== undefined) {
+    const classified = classifyPlatformString(uaPlatform);
+    if (classified !== null) return classified;
+  }
+
+  if (source.platform !== undefined) {
+    const classified = classifyPlatformString(source.platform);
+    if (classified !== null) return classified;
+  }
+
+  if (source.userAgent !== undefined) {
+    return classifyUserAgent(source.userAgent);
+  }
+
+  return "other";
+}
+
 export function isModifierCode(code: string): boolean {
-  return MODIFIER_CODE_TO_FLAG.has(code);
+  return MODIFIER_CODE_INFO.has(code);
 }
 
 export function parseKeybind(raw: string): Keybind | null {
@@ -159,7 +270,7 @@ export function parseKeybind(raw: string): Keybind | null {
 
 export function serializeKeybind(keybind: Keybind): string {
   const normalized = normalizeKeybind(keybind);
-  const parts = collectModifierLabels(normalized);
+  const parts = collectModifierTokens(normalized);
   parts.push(normalized.code);
   return parts.join("+");
 }
@@ -168,7 +279,7 @@ export function matchesKeybind(event: KeyEventLike, keybind: Keybind): boolean {
   if (event.code !== keybind.code) return false;
 
   const normalized = normalizeKeybind(keybind);
-  const selfFlag = MODIFIER_CODE_TO_FLAG.get(normalized.code);
+  const selfFlag = MODIFIER_CODE_INFO.get(normalized.code)?.flag;
   for (const { flag, eventKey } of MODIFIER_ORDER) {
     if (flag === selfFlag) continue;
     if (event[eventKey] !== normalized[flag]) return false;
@@ -181,7 +292,7 @@ export function isKeybindKey(event: KeyEventLike, keybind: Keybind): boolean {
   const normalized = normalizeKeybind(keybind);
   if (event.code === normalized.code) return true;
 
-  const modifierFlag = MODIFIER_CODE_TO_FLAG.get(event.code);
+  const modifierFlag = MODIFIER_CODE_INFO.get(event.code)?.flag;
   return modifierFlag !== undefined && normalized[modifierFlag];
 }
 
@@ -189,16 +300,19 @@ export function isKeybindRelease(event: KeyEventLike, keybind: Keybind): boolean
   return isKeybindKey(event, keybind);
 }
 
-export function formatKeybind(raw: string): string {
+export function formatKeybind(raw: string, platform: KeybindPlatform = "other"): string {
   const parsed = parseKeybind(raw);
   if (!parsed) return raw;
-
-  const parts = collectModifierLabels(parsed);
-  parts.push(formatKeyCode(parsed.code));
-  return parts.join(" + ");
+  return formatParsedKeybind(parsed, platform, "symbol");
 }
 
-export function createKeybindRecorder(): KeybindRecorder {
+export function formatKeybindDescription(raw: string, platform: KeybindPlatform = "other"): string {
+  const parsed = parseKeybind(raw);
+  if (!parsed) return raw;
+  return formatParsedKeybind(parsed, platform, "name");
+}
+
+export function createKeybindRecorder(platform: KeybindPlatform = "other"): KeybindRecorder {
   const heldModifiers = new Set<string>();
   let preview = "...";
   let terminalResult: RecorderResult | undefined;
@@ -222,7 +336,7 @@ export function createKeybindRecorder(): KeybindRecorder {
       for (const { flag, eventKey } of MODIFIER_ORDER) {
         if (event[eventKey]) flags[flag] = true;
       }
-      preview = formatModifierPreview(flags);
+      preview = formatModifierPreview(flags, platform);
       return { status: "recording", preview };
     }
 
@@ -257,7 +371,7 @@ export function createKeybindRecorder(): KeybindRecorder {
       return terminalResult;
     }
 
-    preview = formatModifierPreview(flagsFromHeldModifiers(heldModifiers));
+    preview = formatModifierPreview(flagsFromHeldModifiers(heldModifiers), platform);
     return { status: "recording", preview };
   };
 
