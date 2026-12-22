@@ -34,6 +34,7 @@ onMounted(async () => {
   });
 
   try {
+    await ensureSettingsMigrated();
     const [storedSpeed, storedKeybind, storedShowIndicator, storedDisabledHosts, tabs] =
       await Promise.all([
         playbackSpeedStorage.getValue(),

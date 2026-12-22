@@ -9,6 +9,7 @@ import {
   matchesKeybind,
   parseKeybind,
 } from "@/utils/keybind";
+import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
 import { resolveVideo } from "@/utils/video-resolver";
 
 import App from "./App.vue";
@@ -18,6 +19,9 @@ export default defineContentScript({
   allFrames: true,
   cssInjectionMode: "ui",
   async main(ctx) {
+    await ensureSettingsMigrated();
+    if (ctx.isInvalid) return;
+
     const [playbackSpeed, keybind, showIndicator, disabledHosts] = await Promise.all([
       playbackSpeedStorage.getValue(),
       keybindStorage.getValue(),
@@ -41,6 +45,9 @@ export default defineContentScript({
     );
 
     const position = shallowRef<{ x: number; y: number } | null>(null);
+    const gestureSpeed = shallowRef<number | null>(null);
+    const getEffectiveSpeed = () => gestureSpeed.value ?? settings.playbackSpeed;
+    const wheelStepper = createWheelStepper();
     let indicatorMount: Promise<void> | undefined;
     const mountIndicator = async () => {
       const ui = await createShadowRootUi(ctx, {
@@ -49,7 +56,7 @@ export default defineContentScript({
         anchor: document.documentElement,
         onMount(container) {
           const app = createApp({
-            render: () => h(App, { speed: settings.playbackSpeed, position: position.value }),
+            render: () => h(App, { speed: getEffectiveSpeed(), position: position.value }),
           });
           app.mount(container);
           return app;
@@ -63,7 +70,7 @@ export default defineContentScript({
 
     const override = createPlaybackOverride({
       resolveVideo: () => resolveVideo(),
-      getSpeed: () => settings.playbackSpeed,
+      getSpeed: getEffectiveSpeed,
       onVideo(video) {
         if (!video || !settings.showIndicator) {
           position.value = null;
@@ -94,6 +101,8 @@ export default defineContentScript({
     };
     const stopGesture = () => {
       heldKeybind = undefined;
+      gestureSpeed.value = null;
+      wheelStepper.reset();
       override.stop();
     };
     ctx.onInvalidated(
@@ -117,7 +126,16 @@ export default defineContentScript({
         if (isSiteDisabled) return;
 
         if (heldKeybind !== undefined) {
-          if (isKeybindKey(event, heldKeybind)) consumeShortcut(event);
+          if (isKeybindKey(event, heldKeybind)) {
+            consumeShortcut(event);
+            return;
+          }
+
+          const direction = getKeyStepDirection(event.code);
+          if (direction !== 0) {
+            gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+            consumeShortcut(event);
+          }
           return;
         }
 
@@ -136,6 +154,22 @@ export default defineContentScript({
         consumeShortcut(event);
       },
       { capture: true },
+    );
+    ctx.addEventListener(
+      window,
+      "wheel",
+      (event) => {
+        if (heldKeybind === undefined || isSiteDisabled) return;
+
+        event.preventDefault();
+        event.stopImmediatePropagation();
+
+        const direction = wheelStepper.consume(event);
+        if (direction !== 0) {
+          gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+        }
+      },
+      { capture: true, passive: false },
     );
     ctx.addEventListener(
       window,
