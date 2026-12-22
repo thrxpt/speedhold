@@ -14,7 +14,7 @@ interface ActiveGesture {
   phase: "active";
   initialVideo: HTMLVideoElement;
   wasPaused: boolean;
-  playback: { video: HTMLVideoElement; rate: number } | null;
+  playback: { video: HTMLVideoElement; baseRate: number; rate: number } | null;
   frameId: number;
 }
 
@@ -43,8 +43,8 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
 
   const applyRate = (active: ActiveGesture, video: HTMLVideoElement | null) => {
     const previous = active.playback;
-    if (previous && previous.video !== video && previous.video.playbackRate !== 1) {
-      previous.video.playbackRate = 1;
+    if (previous && previous.video !== video && previous.video.playbackRate !== previous.baseRate) {
+      previous.video.playbackRate = previous.baseRate;
     }
 
     if (!video) {
@@ -53,15 +53,17 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
       return;
     }
 
+    const baseRate = previous?.video === video ? previous.baseRate : video.playbackRate;
     const speed = deps.getSpeed();
     const continuingBoost = previous?.video === video && previous.rate === speed;
     const bufferSeconds = continuingBoost ? BOOST_MIN_BUFFER_SECONDS : BOOST_RESUME_BUFFER_SECONDS;
-    const canApplySpeed = speed <= 1 || hasBufferedPlayback(video, speed * bufferSeconds);
-    const rate = canApplySpeed ? speed : 1;
+    const canApplySpeed =
+      speed <= Math.max(1, baseRate) || hasBufferedPlayback(video, speed * bufferSeconds);
+    const rate = canApplySpeed ? speed : baseRate;
     if (video.playbackRate !== rate) video.playbackRate = rate;
 
     if (previous?.video === video) previous.rate = rate;
-    else active.playback = { video, rate };
+    else active.playback = { video, baseRate, rate };
 
     deps.onVideo(canApplySpeed ? video : null);
   };
