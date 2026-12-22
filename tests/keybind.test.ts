@@ -3,7 +3,10 @@ import { describe, test } from "node:test";
 
 import {
   createKeybindRecorder,
+  detectKeybindPlatform,
   formatKeybind,
+  formatKeybindDescription,
+  formatKeybindParts,
   isKeybindKey,
   isKeybindRelease,
   isModifierCode,
@@ -179,8 +182,99 @@ describe("isKeybindKey and isKeybindRelease", () => {
   });
 });
 
+describe("detectKeybindPlatform", () => {
+  test("prefers userAgentData.platform when non-empty", () => {
+    assert.equal(detectKeybindPlatform({ userAgentData: { platform: "macOS" } }), "mac");
+    assert.equal(detectKeybindPlatform({ userAgentData: { platform: "Windows" } }), "windows");
+    assert.equal(detectKeybindPlatform({ userAgentData: { platform: "Linux" } }), "other");
+    assert.equal(detectKeybindPlatform({ userAgentData: { platform: "Chrome OS" } }), "other");
+    assert.equal(
+      detectKeybindPlatform({
+        userAgentData: { platform: "Linux" },
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      }),
+      "other",
+    );
+  });
+
+  test("falls back from empty userAgentData.platform to platform", () => {
+    assert.equal(
+      detectKeybindPlatform({ userAgentData: { platform: "" }, platform: "MacIntel" }),
+      "mac",
+    );
+    assert.equal(
+      detectKeybindPlatform({ userAgentData: { platform: "   " }, platform: "Win32" }),
+      "windows",
+    );
+    assert.equal(
+      detectKeybindPlatform({ userAgentData: { platform: "" }, platform: "Linux x86_64" }),
+      "other",
+    );
+  });
+
+  test("falls back to userAgent when userAgentData and platform are absent", () => {
+    assert.equal(
+      detectKeybindPlatform({
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+      }),
+      "mac",
+    );
+    assert.equal(
+      detectKeybindPlatform({
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      }),
+      "windows",
+    );
+    assert.equal(
+      detectKeybindPlatform({
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+      }),
+      "other",
+    );
+    assert.equal(
+      detectKeybindPlatform({
+        userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+      }),
+      "other",
+    );
+  });
+
+  test("uses word boundaries and returns other for missing sources", () => {
+    assert.equal(detectKeybindPlatform({ platform: "Darwin" }), "other");
+    assert.equal(detectKeybindPlatform(null), "other");
+    assert.equal(detectKeybindPlatform({}), "other");
+  });
+});
+
+describe("formatKeybindParts", () => {
+  test("returns a single keycap for single keys and bare side-specific modifiers", () => {
+    assert.deepEqual(formatKeybindParts("KeyS"), ["S"]);
+    assert.deepEqual(formatKeybindParts("AltLeft", "mac"), ["L ⌥"]);
+    assert.deepEqual(formatKeybindParts("MetaLeft", "windows"), ["L ⊞"]);
+  });
+
+  test("splits multi-key combos into individual platform keycaps", () => {
+    assert.deepEqual(formatKeybindParts("Meta+KeyK", "mac"), ["⌘", "K"]);
+    assert.deepEqual(formatKeybindParts("Ctrl+Alt+Space", "mac"), ["⌃", "⌥", "␣"]);
+    assert.deepEqual(formatKeybindParts("Ctrl+Alt+Shift+Meta+Space", "windows"), [
+      "Ctrl",
+      "Alt",
+      "⇧",
+      "⊞",
+      "␣",
+    ]);
+    assert.deepEqual(formatKeybindParts("Ctrl+Alt+Space"), ["Ctrl", "Alt", "␣"]);
+  });
+
+  test("handles invalid, empty, and whitespace-only values", () => {
+    assert.deepEqual(formatKeybindParts("Shift+"), ["Shift+"]);
+    assert.deepEqual(formatKeybindParts(""), []);
+    assert.deepEqual(formatKeybindParts("  "), ["  "]);
+  });
+});
+
 describe("formatKeybind", () => {
-  test("formats letters, digits, arrows, punctuation, and named keys", () => {
+  test("formats universal key symbols for letters, digits, arrows, punctuation, and named keys", () => {
     const expected = new Map<string, string>([
       ["KeyA", "A"],
       ["KeyZ", "Z"],
@@ -201,18 +295,13 @@ describe("formatKeybind", () => {
       ["Comma", ","],
       ["Period", "."],
       ["Slash", "/"],
-      ["Space", "Space"],
-      ["Tab", "Tab"],
-      ["Enter", "Enter"],
-      ["Backspace", "Backspace"],
-      ["ShiftLeft", "L Shift"],
-      ["ShiftRight", "R Shift"],
-      ["ControlLeft", "L Ctrl"],
-      ["ControlRight", "R Ctrl"],
-      ["AltLeft", "L Alt"],
-      ["AltRight", "R Alt"],
-      ["MetaLeft", "L Meta"],
-      ["MetaRight", "R Meta"],
+      ["Space", "␣"],
+      ["Tab", "⇥"],
+      ["Enter", "⏎"],
+      ["Backspace", "⌫"],
+      ["Delete", "⌦"],
+      ["CapsLock", "⇪"],
+      ["Escape", "⎋"],
     ]);
 
     for (const [raw, label] of expected) {
@@ -220,10 +309,43 @@ describe("formatKeybind", () => {
     }
   });
 
-  test("formats combos and falls back to raw text for unknown or invalid values", () => {
-    assert.equal(formatKeybind("Shift+KeyS"), "Shift + S");
-    assert.equal(formatKeybind("Ctrl+Alt+Space"), "Ctrl + Alt + Space");
-    assert.equal(formatKeybind("Ctrl+Shift+Backquote"), "Ctrl + Shift + `");
+  test("formats mac platform modifier symbols and combos", () => {
+    assert.equal(formatKeybind("ShiftLeft", "mac"), "L ⇧");
+    assert.equal(formatKeybind("ShiftRight", "mac"), "R ⇧");
+    assert.equal(formatKeybind("ControlLeft", "mac"), "L ⌃");
+    assert.equal(formatKeybind("ControlRight", "mac"), "R ⌃");
+    assert.equal(formatKeybind("AltLeft", "mac"), "L ⌥");
+    assert.equal(formatKeybind("AltRight", "mac"), "R ⌥");
+    assert.equal(formatKeybind("MetaLeft", "mac"), "L ⌘");
+    assert.equal(formatKeybind("MetaRight", "mac"), "R ⌘");
+    assert.equal(formatKeybind("Shift+KeyS", "mac"), "⇧ S");
+    assert.equal(formatKeybind("Alt+KeyS", "mac"), "⌥ S");
+    assert.equal(formatKeybind("Ctrl+Alt+Space", "mac"), "⌃ ⌥ ␣");
+    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK", "mac"), "⌃ ⌥ ⇧ ⌘ K");
+    assert.equal(formatKeybind("Ctrl+ShiftLeft", "mac"), "⌃ L ⇧");
+  });
+
+  test("formats windows platform modifier symbols and combos", () => {
+    assert.equal(formatKeybind("AltLeft", "windows"), "L Alt");
+    assert.equal(formatKeybind("MetaLeft", "windows"), "L ⊞");
+    assert.equal(formatKeybind("MetaRight", "windows"), "R ⊞");
+    assert.equal(formatKeybind("ShiftLeft", "windows"), "L ⇧");
+    assert.equal(formatKeybind("ControlLeft", "windows"), "L Ctrl");
+    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK", "windows"), "Ctrl Alt ⇧ ⊞ K");
+    assert.equal(formatKeybind("Ctrl+Alt+Space", "windows"), "Ctrl Alt ␣");
+  });
+
+  test("formats default other platform modifier symbols and combos", () => {
+    assert.equal(formatKeybind("MetaLeft"), "L Meta");
+    assert.equal(formatKeybind("ShiftLeft"), "L ⇧");
+    assert.equal(formatKeybind("AltLeft"), "L Alt");
+    assert.equal(formatKeybind("ControlLeft"), "L Ctrl");
+    assert.equal(formatKeybind("Shift+KeyS"), "⇧ S");
+    assert.equal(formatKeybind("Ctrl+Alt+Space"), "Ctrl Alt ␣");
+    assert.equal(formatKeybind("Ctrl+Alt+Shift+Meta+KeyK"), "Ctrl Alt ⇧ Meta K");
+  });
+
+  test("falls back to raw text for unknown or invalid values", () => {
     assert.equal(formatKeybind("F13"), "F13");
     assert.equal(formatKeybind("IntlBackslash"), "IntlBackslash");
     assert.equal(formatKeybind("Shift+"), "Shift+");
@@ -231,10 +353,36 @@ describe("formatKeybind", () => {
   });
 });
 
+describe("formatKeybindDescription", () => {
+  test("formats descriptive names for mac, windows, and other platforms", () => {
+    assert.equal(formatKeybindDescription("AltLeft", "mac"), "Left Option");
+    assert.equal(formatKeybindDescription("MetaRight", "mac"), "Right Command");
+    assert.equal(
+      formatKeybindDescription("Ctrl+Alt+Shift+Meta+Space", "mac"),
+      "Control + Option + Shift + Command + Space",
+    );
+    assert.equal(formatKeybindDescription("ArrowUp", "mac"), "Up Arrow");
+    assert.equal(formatKeybindDescription("Delete", "mac"), "Delete");
+    assert.equal(formatKeybindDescription("CapsLock", "mac"), "Caps Lock");
+
+    assert.equal(formatKeybindDescription("MetaLeft", "windows"), "Left Win");
+    assert.equal(formatKeybindDescription("Ctrl+Alt+Space", "windows"), "Ctrl + Alt + Space");
+
+    assert.equal(formatKeybindDescription("MetaLeft"), "Left Meta");
+    assert.equal(formatKeybindDescription("ShiftLeft"), "Left Shift");
+  });
+
+  test("falls back to raw text for invalid values", () => {
+    assert.equal(formatKeybindDescription("Shift+"), "Shift+");
+    assert.equal(formatKeybindDescription(""), "");
+  });
+});
+
 describe("createKeybindRecorder", () => {
   test("commits a bare single key immediately", () => {
     const recorder = createKeybindRecorder();
     assert.equal(recorder.getPreview(), "...");
+    assert.deepEqual(recorder.getPreviewParts(), ["..."]);
     assert.deepEqual(recorder.onKeyDown(keyEvent("KeyS")), {
       status: "committed",
       keybind: "KeyS",
@@ -249,7 +397,8 @@ describe("createKeybindRecorder", () => {
     const comboRecorder = createKeybindRecorder();
     assert.deepEqual(comboRecorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "Shift + ...",
+      preview: "⇧ ...",
+      previewParts: ["⇧", "..."],
     });
     assert.deepEqual(comboRecorder.onKeyDown(keyEvent("Escape", { shiftKey: true })), {
       status: "cancelled",
@@ -261,9 +410,11 @@ describe("createKeybindRecorder", () => {
     const recorder = createKeybindRecorder();
     assert.deepEqual(recorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "Shift + ...",
+      preview: "⇧ ...",
+      previewParts: ["⇧", "..."],
     });
-    assert.equal(recorder.getPreview(), "Shift + ...");
+    assert.equal(recorder.getPreview(), "⇧ ...");
+    assert.deepEqual(recorder.getPreviewParts(), ["⇧", "..."]);
     assert.deepEqual(recorder.onKeyDown(keyEvent("KeyS", { shiftKey: true })), {
       status: "committed",
       keybind: "Shift+KeyS",
@@ -278,7 +429,8 @@ describe("createKeybindRecorder", () => {
     const recorder = createKeybindRecorder();
     assert.deepEqual(recorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "Shift + ...",
+      preview: "⇧ ...",
+      previewParts: ["⇧", "..."],
     });
     assert.deepEqual(recorder.onKeyUp(keyEvent("ShiftLeft")), {
       status: "committed",
@@ -290,18 +442,21 @@ describe("createKeybindRecorder", () => {
     const recorder = createKeybindRecorder();
     assert.deepEqual(recorder.onKeyDown(keyEvent("ShiftLeft", { shiftKey: true })), {
       status: "recording",
-      preview: "Shift + ...",
+      preview: "⇧ ...",
+      previewParts: ["⇧", "..."],
     });
     assert.deepEqual(
       recorder.onKeyDown(keyEvent("ControlLeft", { shiftKey: true, ctrlKey: true })),
       {
         status: "recording",
-        preview: "Ctrl + Shift + ...",
+        preview: "Ctrl ⇧ ...",
+        previewParts: ["Ctrl", "⇧", "..."],
       },
     );
     assert.deepEqual(recorder.onKeyUp(keyEvent("ShiftLeft", { ctrlKey: true })), {
       status: "recording",
-      preview: "Ctrl + ...",
+      preview: "Ctrl ...",
+      previewParts: ["Ctrl", "..."],
     });
     assert.deepEqual(recorder.onKeyDown(keyEvent("KeyS", { ctrlKey: true })), {
       status: "committed",
@@ -319,23 +474,88 @@ describe("createKeybindRecorder", () => {
     });
   });
 
+  test("previews mac symbols while committing canonical ASCII keybinds", () => {
+    const comboRecorder = createKeybindRecorder("mac");
+    assert.deepEqual(comboRecorder.onKeyDown(keyEvent("AltLeft", { altKey: true })), {
+      status: "recording",
+      preview: "⌥ ...",
+      previewParts: ["⌥", "..."],
+    });
+    assert.deepEqual(comboRecorder.getPreviewParts(), ["⌥", "..."]);
+    assert.deepEqual(
+      comboRecorder.onKeyDown(keyEvent("ControlLeft", { altKey: true, ctrlKey: true })),
+      {
+        status: "recording",
+        preview: "⌃ ⌥ ...",
+        previewParts: ["⌃", "⌥", "..."],
+      },
+    );
+    assert.deepEqual(
+      comboRecorder.onKeyDown(keyEvent("MetaLeft", { altKey: true, ctrlKey: true, metaKey: true })),
+      {
+        status: "recording",
+        preview: "⌃ ⌥ ⌘ ...",
+        previewParts: ["⌃", "⌥", "⌘", "..."],
+      },
+    );
+    assert.deepEqual(comboRecorder.getPreviewParts(), ["⌃", "⌥", "⌘", "..."]);
+    assert.deepEqual(comboRecorder.onKeyUp(keyEvent("AltLeft", { ctrlKey: true, metaKey: true })), {
+      status: "recording",
+      preview: "⌃ ⌘ ...",
+      previewParts: ["⌃", "⌘", "..."],
+    });
+    assert.deepEqual(comboRecorder.onKeyDown(keyEvent("KeyS", { ctrlKey: true, metaKey: true })), {
+      status: "committed",
+      keybind: "Ctrl+Meta+KeyS",
+    });
+
+    const tapRecorder = createKeybindRecorder("mac");
+    assert.deepEqual(tapRecorder.onKeyDown(keyEvent("AltLeft", { altKey: true })), {
+      status: "recording",
+      preview: "⌥ ...",
+      previewParts: ["⌥", "..."],
+    });
+    assert.deepEqual(tapRecorder.onKeyUp(keyEvent("AltLeft")), {
+      status: "committed",
+      keybind: "AltLeft",
+    });
+  });
+
+  test("previews windows symbols while committing canonical ASCII keybinds", () => {
+    const recorder = createKeybindRecorder("windows");
+    assert.deepEqual(recorder.onKeyDown(keyEvent("MetaLeft", { metaKey: true })), {
+      status: "recording",
+      preview: "⊞ ...",
+      previewParts: ["⊞", "..."],
+    });
+    assert.deepEqual(recorder.getPreviewParts(), ["⊞", "..."]);
+    assert.deepEqual(recorder.onKeyDown(keyEvent("KeyS", { metaKey: true })), {
+      status: "committed",
+      keybind: "Meta+KeyS",
+    });
+  });
+
   test("ignores stray keyups, empty codes, and Unidentified keys", () => {
     const recorder = createKeybindRecorder();
     assert.deepEqual(recorder.onKeyDown(keyEvent("")), {
       status: "recording",
       preview: "...",
+      previewParts: ["..."],
     });
     assert.deepEqual(recorder.onKeyDown(keyEvent("Unidentified")), {
       status: "recording",
       preview: "...",
+      previewParts: ["..."],
     });
     assert.deepEqual(recorder.onKeyUp(keyEvent("KeyS")), {
       status: "recording",
       preview: "...",
+      previewParts: ["..."],
     });
     assert.deepEqual(recorder.onKeyUp(keyEvent("ShiftLeft")), {
       status: "recording",
       preview: "...",
+      previewParts: ["..."],
     });
     assert.deepEqual(recorder.cancel(), { status: "cancelled" });
     assert.deepEqual(recorder.cancel(), { status: "cancelled" });

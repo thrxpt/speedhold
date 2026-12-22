@@ -3,25 +3,33 @@ import { Minus, Plus, RotateCcw } from "@lucide/vue";
 
 import {
   createKeybindRecorder,
-  formatKeybind,
+  detectKeybindPlatform,
+  formatKeybindDescription,
+  formatKeybindParts,
   type KeybindRecorder,
   type RecorderResult,
 } from "@/utils/keybind";
 
+const platform = detectKeybindPlatform();
 const speed = ref(DEFAULT_CONFIG.playbackSpeed);
 const keybind = ref(DEFAULT_CONFIG.keybind);
 const showIndicator = ref(DEFAULT_CONFIG.showIndicator);
 const disabledHosts = ref<string[]>([...DEFAULT_CONFIG.disabledHosts]);
 const currentHost = ref<string | null>(null);
 const isRecording = ref(false);
-const recordingPreview = ref("...");
+const recordingPreviewParts = ref<readonly string[]>(["..."]);
 let recorder: KeybindRecorder | null = null;
 let isHydrating = true;
 let unwatchDisabledHosts: (() => void) | undefined;
 
-const formattedKeybind = computed(() => formatKeybind(keybind.value));
-const keybindLabel = computed(() =>
-  isRecording.value ? recordingPreview.value : formattedKeybind.value,
+const formattedKeybindParts = computed(() => formatKeybindParts(keybind.value, platform));
+const keybindParts = computed(() =>
+  isRecording.value ? recordingPreviewParts.value : formattedKeybindParts.value,
+);
+const keybindTitle = computed(() =>
+  isRecording.value
+    ? "Press a keybind, or Esc to cancel"
+    : formatKeybindDescription(keybind.value, platform),
 );
 
 const isEnabledOnSite = computed(
@@ -83,7 +91,7 @@ const stopRecording = () => {
   recorder?.cancel();
   recorder = null;
   isRecording.value = false;
-  recordingPreview.value = "...";
+  recordingPreviewParts.value = ["..."];
   window.removeEventListener("keydown", handleKeydown);
   window.removeEventListener("keyup", handleKeyup);
   window.removeEventListener("blur", handleBlur);
@@ -91,7 +99,7 @@ const stopRecording = () => {
 
 const applyRecorderResult = (result: RecorderResult) => {
   if (result.status === "recording") {
-    recordingPreview.value = result.preview;
+    recordingPreviewParts.value = result.previewParts;
     return;
   }
   if (result.status === "committed") {
@@ -126,9 +134,9 @@ const startRecording = (event: MouseEvent) => {
   if (event.currentTarget instanceof HTMLElement) {
     event.currentTarget.blur();
   }
-  recorder = createKeybindRecorder();
+  recorder = createKeybindRecorder(platform);
   isRecording.value = true;
-  recordingPreview.value = recorder.getPreview();
+  recordingPreviewParts.value = recorder.getPreviewParts();
   window.addEventListener("keydown", handleKeydown);
   window.addEventListener("keyup", handleKeyup);
   window.addEventListener("blur", handleBlur);
@@ -214,9 +222,16 @@ const setPreset = (val: number) => {
           <button
             @click="startRecording"
             :class="['keybind', { recording: isRecording }]"
-            :title="keybindLabel"
+            :title="keybindTitle"
+            :aria-label="keybindTitle"
           >
-            {{ keybindLabel }}
+            <kbd
+              v-for="(part, index) in keybindParts"
+              :key="`${index}-${part}`"
+              :class="['keycap', { pending: isRecording && index === keybindParts.length - 1 }]"
+            >
+              {{ part }}
+            </kbd>
           </button>
         </div>
 
@@ -425,24 +440,64 @@ h1 {
 }
 
 .keybind {
-  background: var(--hover);
-  border: 1px solid var(--border);
-  color: var(--text);
-  padding: 4px 12px;
-  border-radius: 6px;
-  font-family: "Outfit Variable", sans-serif;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  min-width: 40px;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
   max-width: 170px;
-  text-align: center;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  cursor: pointer;
 }
 
-.keybind.recording {
+.keybind:focus-visible {
+  outline: none;
+}
+
+.keybind:focus-visible .keycap {
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.keycap {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  background: #242424;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: #d4d4d4;
+  font-family:
+    "Outfit Variable",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+
+.keybind:hover .keycap {
+  background: #2e2e2e;
+  color: var(--text);
+}
+
+.keybind.recording .keycap {
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.keybind.recording .keycap.pending {
   border-color: var(--accent);
   color: var(--accent);
   animation: blink 1s infinite;
