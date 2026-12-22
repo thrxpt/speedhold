@@ -11,3 +11,7 @@ export const keybindStorage = storage.defineItem<string>("local:keybind", {
 export const showIndicatorStorage = storage.defineItem<boolean>("local:showIndicator", {
   defaultValue: DEFAULT_CONFIG.showIndicator,
 });
+
+export const disabledHostsStorage = storage.defineItem<string[]>("local:disabledHosts", {
+  fallback: DEFAULT_CONFIG.disabledHosts,
+});

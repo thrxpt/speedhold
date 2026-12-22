@@ -4,25 +4,64 @@ import { Minus, Plus, RotateCcw } from "@lucide/vue";
 const speed = ref(DEFAULT_CONFIG.playbackSpeed);
 const keybind = ref(DEFAULT_CONFIG.keybind);
 const showIndicator = ref(DEFAULT_CONFIG.showIndicator);
+const disabledHosts = ref<string[]>([...DEFAULT_CONFIG.disabledHosts]);
+const currentHost = ref<string | null>(null);
 const isRecording = ref(false);
+let isHydrating = true;
+let unwatchDisabledHosts: (() => void) | undefined;
+
+const isEnabledOnSite = computed(
+  () => currentHost.value !== null && !isHostDisabled(disabledHosts.value, currentHost.value),
+);
 
 onMounted(async () => {
-  speed.value = await playbackSpeedStorage.getValue();
-  keybind.value = await keybindStorage.getValue();
-  showIndicator.value = await showIndicatorStorage.getValue();
+  unwatchDisabledHosts = disabledHostsStorage.watch((hosts) => {
+    disabledHosts.value = normalizeDisabledHosts(hosts);
+  });
+
+  try {
+    const [storedSpeed, storedKeybind, storedShowIndicator, storedDisabledHosts, tabs] =
+      await Promise.all([
+        playbackSpeedStorage.getValue(),
+        keybindStorage.getValue(),
+        showIndicatorStorage.getValue(),
+        disabledHostsStorage.getValue(),
+        browser.tabs.query({ active: true, currentWindow: true }).catch(() => []),
+      ]);
+    speed.value = storedSpeed;
+    keybind.value = storedKeybind;
+    showIndicator.value = storedShowIndicator;
+    disabledHosts.value = normalizeDisabledHosts(storedDisabledHosts);
+    currentHost.value = extractHostFromUrl(tabs[0]?.url);
+  } finally {
+    await nextTick();
+    isHydrating = false;
+  }
+});
+
+onUnmounted(() => {
+  unwatchDisabledHosts?.();
 });
 
 watch(speed, (newVal) => {
-  playbackSpeedStorage.setValue(newVal);
+  if (!isHydrating) playbackSpeedStorage.setValue(newVal);
 });
 
 watch(keybind, (newVal) => {
-  keybindStorage.setValue(newVal);
+  if (!isHydrating) keybindStorage.setValue(newVal);
 });
 
 watch(showIndicator, (newVal) => {
-  showIndicatorStorage.setValue(newVal);
+  if (!isHydrating) showIndicatorStorage.setValue(newVal);
 });
+
+const handleSiteToggle = async (event: Event) => {
+  const host = currentHost.value;
+  if (!host || !(event.target instanceof HTMLInputElement)) return;
+  const nextHosts = setHostDisabled(disabledHosts.value, host, !event.target.checked);
+  disabledHosts.value = nextHosts;
+  await disabledHostsStorage.setValue(nextHosts);
+};
 
 const startRecording = () => {
   isRecording.value = true;
@@ -126,6 +165,22 @@ const setPreset = (val: number) => {
           <span class="label">Overlay</span>
           <label class="switch">
             <input type="checkbox" v-model="showIndicator" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div v-if="currentHost" class="setting-row site-row">
+          <div class="site-label">
+            <span class="label">Enable on site</span>
+            <span class="site-host" :title="currentHost">{{ currentHost }}</span>
+          </div>
+          <label class="switch">
+            <input
+              type="checkbox"
+              :checked="isEnabledOnSite"
+              :aria-label="`Enable SpeedHold on ${currentHost}`"
+              @change="handleSiteToggle"
+            />
             <span class="switch-slider"></span>
           </label>
         </div>
@@ -333,9 +388,29 @@ h1 {
   }
 }
 
+.site-row {
+  gap: 12px;
+}
+
+.site-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.site-host {
+  font-size: 11px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .switch {
   position: relative;
   display: inline-block;
+  flex-shrink: 0;
   width: 32px;
   height: 18px;
 }
