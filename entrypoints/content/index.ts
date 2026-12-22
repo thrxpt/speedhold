@@ -2,10 +2,13 @@ import "@/assets/style.css";
 import "@fontsource-variable/outfit/wght.css";
 import { createApp, h, reactive, shallowRef } from "vue";
 
+import { resolveVideo } from "@/utils/video-resolver";
+
 import App from "./App.vue";
 
 export default defineContentScript({
   matches: ["<all_urls>"],
+  allFrames: true,
   cssInjectionMode: "ui",
   async main(ctx) {
     const [playbackSpeed, keybind, showIndicator] = await Promise.all([
@@ -54,7 +57,7 @@ export default defineContentScript({
     };
 
     const override = createPlaybackOverride({
-      resolveVideo: () => document.querySelector("video"),
+      resolveVideo: () => resolveVideo(),
       getSpeed: () => settings.playbackSpeed,
       onVideo(video) {
         if (!video || !settings.showIndicator) {
