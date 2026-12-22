@@ -2,6 +2,13 @@ import "@/assets/style.css";
 import "@fontsource-variable/outfit/wght.css";
 import { createApp, h, reactive, shallowRef } from "vue";
 
+import {
+  isKeybindKey,
+  isKeybindRelease,
+  type Keybind,
+  matchesKeybind,
+  parseKeybind,
+} from "@/utils/keybind";
 import { resolveVideo } from "@/utils/video-resolver";
 
 import App from "./App.vue";
@@ -21,14 +28,10 @@ export default defineContentScript({
 
     let isSiteDisabled = isHostDisabled(disabledHosts, location.hostname);
     const settings = reactive({ playbackSpeed, keybind, showIndicator });
+    let activeKeybind = parseKeybind(settings.keybind);
     ctx.onInvalidated(
       playbackSpeedStorage.watch((speed) => {
         settings.playbackSpeed = speed;
-      }),
-    );
-    ctx.onInvalidated(
-      keybindStorage.watch((code) => {
-        settings.keybind = code;
       }),
     );
     ctx.onInvalidated(
@@ -84,15 +87,22 @@ export default defineContentScript({
       },
     });
 
-    let heldKey: string | undefined;
+    let heldKeybind: Keybind | undefined;
     const consumeShortcut = (event: KeyboardEvent) => {
       event.preventDefault();
       event.stopImmediatePropagation();
     };
     const stopGesture = () => {
-      heldKey = undefined;
+      heldKeybind = undefined;
       override.stop();
     };
+    ctx.onInvalidated(
+      keybindStorage.watch((rawKeybind) => {
+        settings.keybind = rawKeybind;
+        activeKeybind = parseKeybind(rawKeybind);
+        stopGesture();
+      }),
+    );
     ctx.onInvalidated(
       disabledHostsStorage.watch((hosts) => {
         isSiteDisabled = isHostDisabled(hosts, location.hostname);
@@ -106,24 +116,23 @@ export default defineContentScript({
       (event) => {
         if (isSiteDisabled) return;
 
-        if (event.code !== heldKey) {
-          if (
-            event.code !== settings.keybind ||
-            event.repeat ||
-            heldKey !== undefined ||
-            event.isComposing
-          )
-            return;
-
-          const hasModifier = event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
-          if (hasModifier && !event.getModifierState(event.key)) return;
-
-          if (isEditableTarget(event)) return;
-
-          if (!override.start()) return;
-          heldKey = event.code;
+        if (heldKeybind !== undefined) {
+          if (isKeybindKey(event, heldKeybind)) consumeShortcut(event);
+          return;
         }
 
+        if (
+          !activeKeybind ||
+          event.repeat ||
+          event.isComposing ||
+          !matchesKeybind(event, activeKeybind)
+        )
+          return;
+
+        if (isEditableTarget(event)) return;
+
+        if (!override.start()) return;
+        heldKeybind = activeKeybind;
         consumeShortcut(event);
       },
       { capture: true },
@@ -132,7 +141,7 @@ export default defineContentScript({
       window,
       "keyup",
       (event) => {
-        if (event.code !== heldKey) return;
+        if (!heldKeybind || !isKeybindRelease(event, heldKeybind)) return;
         consumeShortcut(event);
         stopGesture();
       },
