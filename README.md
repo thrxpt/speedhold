@@ -1,12 +1,12 @@
 # <img src="assets/icon.png" width="32" height="32" align="center" /> SpeedHold
 
-Hold a hotkey to speed up any video. Release to return to normal speed.
+Hold a hotkey to speed up any video. Release to restore the previous speed.
 
 ## How to Use
 
 1. Open any video.
 2. Hold **S** (default) to speed up.
-3. Release to return to 1x speed.
+3. Release to restore the previous speed.
 
 _Configure the hotkey and speed multiplier in the extension popup._
 
