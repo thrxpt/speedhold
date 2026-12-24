@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { Minus, Plus, RotateCcw } from "@lucide/vue";
+import { ChevronDown, Minus, Plus, RotateCcw, X } from "@lucide/vue";
 import NumberFlow from "@number-flow/vue";
 
 import {
@@ -22,6 +22,7 @@ const speed = ref(DEFAULT_CONFIG.playbackSpeed);
 const keybind = ref(DEFAULT_CONFIG.keybind);
 const showIndicator = ref(DEFAULT_CONFIG.showIndicator);
 const disabledHosts = ref<string[]>([...DEFAULT_CONFIG.disabledHosts]);
+const showDisabledSites = ref(false);
 const currentHost = ref<string | null>(null);
 const isRecording = ref(false);
 const recordingPreviewParts = ref<readonly string[]>(["..."]);
@@ -86,10 +87,23 @@ watch(showIndicator, (newVal) => {
   if (!isHydrating.value) showIndicatorStorage.setValue(newVal);
 });
 
+watch(
+  () => disabledHosts.value.length,
+  (count) => {
+    if (count === 0) showDisabledSites.value = false;
+  },
+);
+
 const handleSiteToggle = async (event: Event) => {
   const host = currentHost.value;
   if (!host || !(event.target instanceof HTMLInputElement)) return;
   const nextHosts = setHostDisabled(disabledHosts.value, host, !event.target.checked);
+  disabledHosts.value = nextHosts;
+  await disabledHostsStorage.setValue(nextHosts);
+};
+
+const reenableHost = async (host: string) => {
+  const nextHosts = setHostDisabled(disabledHosts.value, host, false);
   disabledHosts.value = nextHosts;
   await disabledHostsStorage.setValue(nextHosts);
 };
@@ -275,7 +289,44 @@ const setPreset = (val: number) => {
             <span class="switch-slider"></span>
           </label>
         </div>
+
+        <div v-if="disabledHosts.length > 0" class="disabled-sites">
+          <button
+            type="button"
+            class="disabled-sites-toggle"
+            :aria-expanded="showDisabledSites"
+            aria-controls="disabled-sites-list"
+            @click="showDisabledSites = !showDisabledSites"
+          >
+            <span class="label">
+              Disabled sites
+              <span class="disabled-sites-count">({{ disabledHosts.length }})</span>
+            </span>
+            <ChevronDown
+              :size="14"
+              :class="['disabled-sites-chevron', { expanded: showDisabledSites }]"
+              aria-hidden="true"
+            />
+          </button>
+
+          <ul v-if="showDisabledSites" id="disabled-sites-list" class="disabled-sites-list">
+            <li v-for="host in disabledHosts" :key="host" class="disabled-site-item">
+              <span class="disabled-site-host" :title="host">{{ host }}</span>
+              <button
+                type="button"
+                class="remove-site-btn"
+                :title="`Enable on ${host}`"
+                :aria-label="`Enable SpeedHold on ${host}`"
+                @click="reenableHost(host)"
+              >
+                <X :size="12" aria-hidden="true" />
+              </button>
+            </li>
+          </ul>
+        </div>
       </div>
+
+      <p class="speed-step-hint">Hold + ↑/↓ or scroll to adjust speed</p>
     </main>
   </div>
 </template>
@@ -594,5 +645,133 @@ input:checked + .switch-slider {
 
 input:checked + .switch-slider:before {
   transform: translateX(14px);
+}
+
+.disabled-sites {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.disabled-sites-toggle {
+  width: 100%;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-dim);
+  font-family: "Outfit Variable", sans-serif;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: color 0.15s;
+}
+
+.disabled-sites-toggle:hover,
+.disabled-sites-toggle:hover .label {
+  color: var(--text);
+}
+
+.disabled-sites-toggle:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.disabled-sites-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.disabled-sites-chevron {
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.disabled-sites-chevron.expanded {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .disabled-sites-chevron {
+    transition: none;
+  }
+}
+
+.disabled-sites-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  max-height: 132px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+.disabled-site-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 4px 4px 8px;
+  border-radius: 5px;
+  min-width: 0;
+  transition: background-color 0.15s;
+}
+
+.disabled-site-item:hover {
+  background: var(--hover);
+}
+
+.disabled-site-host {
+  font-size: 11px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.remove-site-btn {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    color 0.15s,
+    background-color 0.15s;
+}
+
+.remove-site-btn:hover {
+  color: var(--text);
+  background: var(--border);
+}
+
+.remove-site-btn:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+  color: var(--text);
+}
+
+.speed-step-hint {
+  margin: 20px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  opacity: 0.8;
+  text-align: center;
 }
 </style>
