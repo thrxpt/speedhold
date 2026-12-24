@@ -2,6 +2,7 @@ import "@/assets/style.css";
 import "@fontsource-variable/outfit/wght.css";
 import { createApp, h, reactive, shallowRef } from "vue";
 
+import { computeIndicatorPosition, type IndicatorPosition } from "@/utils/indicator-position";
 import {
   isKeybindKey,
   isKeybindRelease,
@@ -44,7 +45,7 @@ export default defineContentScript({
       }),
     );
 
-    const position = shallowRef<{ x: number; y: number } | null>(null);
+    const position = shallowRef<IndicatorPosition | null>(null);
     const gestureSpeed = shallowRef<number | null>(null);
     const getEffectiveSpeed = () => gestureSpeed.value ?? settings.playbackSpeed;
     const wheelStepper = createWheelStepper();
@@ -77,16 +78,17 @@ export default defineContentScript({
           return;
         }
 
-        const bounds = video.getBoundingClientRect();
-        if (!bounds.width || !bounds.height) {
+        const next = computeIndicatorPosition(video.getBoundingClientRect(), {
+          width: window.innerWidth,
+          height: window.innerHeight,
+        });
+        if (!next) {
           position.value = null;
           return;
         }
 
-        const x = bounds.left + bounds.width / 2;
-        const y = bounds.top + bounds.height * 0.2;
         const previous = position.value;
-        if (previous?.x !== x || previous.y !== y) position.value = { x, y };
+        if (previous?.x !== next.x || previous.y !== next.y) position.value = next;
 
         indicatorMount ??= mountIndicator().catch((error: unknown) => {
           console.warn("SpeedHold could not mount its indicator.", error);
