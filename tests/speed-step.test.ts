@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
-import { createPlaybackOverride } from "../utils/playback-override";
+import { createPlaybackOverride, type PlaybackIndicatorState } from "../utils/playback-override";
 import {
   createWheelStepper,
   getKeyStepDirection,
@@ -258,12 +258,12 @@ describe("live speed stepping with createPlaybackOverride", () => {
     const stepper = createWheelStepper();
     const video = createFakeVideo({ playbackRate: 1.5 });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
 
     const override = createPlaybackOverride({
       resolveVideo: () => video,
       getSpeed: getEffectiveSpeed,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -278,21 +278,21 @@ describe("live speed stepping with createPlaybackOverride", () => {
     assert.equal(override.start(), true);
     frames.tick(startTime);
     assert.equal(video.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video);
+    assert.deepEqual(indicatorCalls.at(-1), { video, status: "active" });
 
     const wheelUp = stepper.consume({ deltaY: -120 });
     assert.equal(wheelUp, 1);
     gestureSpeed = stepSpeed(getEffectiveSpeed(), wheelUp);
     frames.tick(startTime + 16);
     assert.equal(video.playbackRate, 2.5);
-    assert.equal(indicatorCalls.at(-1), video);
+    assert.deepEqual(indicatorCalls.at(-1), { video, status: "active" });
 
     const keyUp = getKeyStepDirection("ArrowUp");
     assert.equal(keyUp, 1);
     gestureSpeed = stepSpeed(getEffectiveSpeed(), keyUp);
     frames.tick(startTime + 32);
     assert.equal(video.playbackRate, 3.0);
-    assert.equal(indicatorCalls.at(-1), video);
+    assert.deepEqual(indicatorCalls.at(-1), { video, status: "active" });
 
     gestureSpeed = stepSpeed(getEffectiveSpeed(), -1);
     gestureSpeed = stepSpeed(getEffectiveSpeed(), -1);
@@ -306,7 +306,7 @@ describe("live speed stepping with createPlaybackOverride", () => {
     assert.equal(gestureSpeed, 2.0);
     frames.tick(startTime + 64);
     assert.equal(video.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video);
+    assert.deepEqual(indicatorCalls.at(-1), { video, status: "active" });
 
     stopGesture();
     assert.equal(video.playbackRate, 1.5);
@@ -318,7 +318,7 @@ describe("live speed stepping with createPlaybackOverride", () => {
     assert.equal(override.start(), true);
     frames.tick(nextStartTime);
     assert.equal(video.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video);
+    assert.deepEqual(indicatorCalls.at(-1), { video, status: "active" });
 
     stopGesture();
     assert.equal(video.playbackRate, 1.5);
@@ -330,12 +330,12 @@ describe("live speed stepping with createPlaybackOverride", () => {
     const getEffectiveSpeed = () => gestureSpeed ?? savedSpeed;
     const video = createFakeVideo({ playbackRate: 2.0 });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
 
     const override = createPlaybackOverride({
       resolveVideo: () => video,
       getSpeed: getEffectiveSpeed,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -350,7 +350,7 @@ describe("live speed stepping with createPlaybackOverride", () => {
     assert.equal(gestureSpeed, 2.5);
     frames.tick(startTime + 16);
     assert.equal(video.playbackRate, 2.5);
-    assert.equal(indicatorCalls.at(-1), video);
+    assert.deepEqual(indicatorCalls.at(-1), { video, status: "active" });
 
     gestureSpeed = null;
     override.stop();

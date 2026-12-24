@@ -2,10 +2,17 @@ const MIN_HOLD_MS = 100;
 const BOOST_MIN_BUFFER_SECONDS = 1;
 const BOOST_RESUME_BUFFER_SECONDS = 2;
 
+export type PlaybackIndicatorStatus = "active" | "buffering";
+
+export type PlaybackIndicatorState = {
+  video: HTMLVideoElement;
+  status: PlaybackIndicatorStatus;
+} | null;
+
 interface PlaybackOverrideDeps {
   resolveVideo: () => HTMLVideoElement | null;
   getSpeed: () => number;
-  onVideo: (video: HTMLVideoElement | null) => void;
+  onVideo: (state: PlaybackIndicatorState) => void;
   requestFrame?: (cb: FrameRequestCallback) => number;
   cancelFrame?: (id: number) => void;
 }
@@ -55,17 +62,18 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
 
     const baseRate = previous?.video === video ? previous.baseRate : video.playbackRate;
     const speed = deps.getSpeed();
+    const wantsBoost = speed > baseRate;
     const continuingBoost = previous?.video === video && previous.rate === speed;
     const bufferSeconds = continuingBoost ? BOOST_MIN_BUFFER_SECONDS : BOOST_RESUME_BUFFER_SECONDS;
     const canApplySpeed =
-      speed > baseRate && (speed <= 1 || hasBufferedPlayback(video, speed * bufferSeconds));
+      wantsBoost && (speed <= 1 || hasBufferedPlayback(video, speed * bufferSeconds));
     const rate = canApplySpeed ? speed : baseRate;
     if (video.playbackRate !== rate) video.playbackRate = rate;
 
     if (previous?.video === video) previous.rate = rate;
     else active.playback = { video, baseRate, rate };
 
-    deps.onVideo(canApplySpeed ? video : null);
+    deps.onVideo(wantsBoost ? { video, status: canApplySpeed ? "active" : "buffering" } : null);
   };
 
   const enforce = (now: number) => {

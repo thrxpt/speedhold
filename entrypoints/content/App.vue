@@ -1,11 +1,14 @@
 <script lang="ts" setup>
 import { FastForward } from "@lucide/vue";
 
+import type { PlaybackIndicatorStatus } from "@/utils/playback-override";
+
 import SpeedNumber from "./SpeedNumber.vue";
 
 defineProps<{
   speed: number;
   position: { x: number; y: number } | null;
+  status: PlaybackIndicatorStatus;
 }>();
 
 const wrapper = useTemplateRef<HTMLDivElement>("wrapper");
@@ -34,7 +37,7 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
     :style="{ left: `${position.x}px`, top: `${position.y}px` }"
     aria-hidden="true"
   >
-    <div class="box">
+    <div class="box" :data-status="status">
       <div class="speed">
         <SpeedNumber class="speed-number" :value="speed" suffix="×" will-change />
       </div>
@@ -76,6 +79,10 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
   .wrapper {
     animation: appear 0.15s ease-out;
   }
+
+  .box {
+    transition: opacity 0.18s ease-out;
+  }
 }
 
 @keyframes appear {
@@ -93,6 +100,10 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
   gap: 6px;
   padding: 6px 18px;
   border-radius: calc(infinity * 1px);
+}
+
+.box[data-status="buffering"] {
+  opacity: 0.55;
 }
 
 .speed {

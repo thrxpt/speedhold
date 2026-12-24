@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
-import { createPlaybackOverride } from "../utils/playback-override";
+import { createPlaybackOverride, type PlaybackIndicatorState } from "../utils/playback-override";
 
 function createTimeRanges(ranges: Array<[number, number]>): TimeRanges {
   return {
@@ -145,11 +145,11 @@ describe("createPlaybackOverride", () => {
   test("boosts from 1.0x to 2.0x, shows the Indicator, and restores 1.0x on stop", () => {
     const video = createFakeVideo({ playbackRate: 1.0 });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => 2.0,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -158,7 +158,7 @@ describe("createPlaybackOverride", () => {
     frames.tick(readyTimestamp());
 
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     override.stop();
 
@@ -169,11 +169,11 @@ describe("createPlaybackOverride", () => {
   test("boosts from 1.5x to 2.0x, shows the Indicator, and restores 1.5x on stop", () => {
     const video = createFakeVideo({ playbackRate: 1.5 });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => 2.0,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -182,7 +182,7 @@ describe("createPlaybackOverride", () => {
     frames.tick(readyTimestamp());
 
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     override.stop();
 
@@ -193,11 +193,11 @@ describe("createPlaybackOverride", () => {
   test("keeps 2.0x and hides the Indicator when baseRate equals speed", () => {
     const video = createFakeVideo({ playbackRate: 2.0 });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => 2.0,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -206,23 +206,29 @@ describe("createPlaybackOverride", () => {
     frames.tick(readyTimestamp());
 
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.includes(video.element), false);
+    assert.equal(
+      indicatorCalls.every((call) => call === null),
+      true,
+    );
     assert.equal(indicatorCalls.at(-1), null);
 
     override.stop();
 
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.includes(video.element), false);
+    assert.equal(
+      indicatorCalls.every((call) => call === null),
+      true,
+    );
   });
 
   test("keeps 2.0x and hides the Indicator when baseRate exceeds speed", () => {
     const video = createFakeVideo({ playbackRate: 2.0 });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => 1.5,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -231,13 +237,19 @@ describe("createPlaybackOverride", () => {
     frames.tick(readyTimestamp());
 
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.includes(video.element), false);
+    assert.equal(
+      indicatorCalls.every((call) => call === null),
+      true,
+    );
     assert.equal(indicatorCalls.at(-1), null);
 
     override.stop();
 
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.includes(video.element), false);
+    assert.equal(
+      indicatorCalls.every((call) => call === null),
+      true,
+    );
   });
 
   test("boosts sub-1x playback from 0.5x to 1.0x without extra forward buffer and restores 0.5x on stop", () => {
@@ -247,11 +259,11 @@ describe("createPlaybackOverride", () => {
       buffered: [],
     });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => 1.0,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -260,7 +272,7 @@ describe("createPlaybackOverride", () => {
     frames.tick(readyTimestamp());
 
     assert.equal(video.element.playbackRate, 1.0);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     override.stop();
 
@@ -268,17 +280,17 @@ describe("createPlaybackOverride", () => {
     assert.equal(indicatorCalls.at(-1), null);
   });
 
-  test("drops back to baseRate on buffer exhaustion and resumes after buffer recovers", () => {
+  test("drops back to baseRate on buffer exhaustion, shows buffering Indicator, and resumes after buffer recovers", () => {
     const video = createFakeVideo({
       playbackRate: 1.5,
       buffered: [[0, 5]],
     });
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => 2.0,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -287,31 +299,151 @@ describe("createPlaybackOverride", () => {
     assert.equal(override.start(), true);
     frames.tick(startTime);
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     video.setBuffered([[0, 2.5]]);
     frames.tick(startTime + 16);
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     video.setBuffered([[0, 1.5]]);
     frames.tick(startTime + 32);
     assert.equal(video.element.playbackRate, 1.5);
-    assert.equal(indicatorCalls.at(-1), null);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "buffering" });
 
     video.setBuffered([[0, 3.0]]);
     frames.tick(startTime + 48);
     assert.equal(video.element.playbackRate, 1.5);
-    assert.equal(indicatorCalls.at(-1), null);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "buffering" });
 
     video.setBuffered([[0, 4.5]]);
     frames.tick(startTime + 64);
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     override.stop();
     assert.equal(video.element.playbackRate, 1.5);
     assert.equal(indicatorCalls.at(-1), null);
+  });
+
+  test("starts in buffering Indicator state when initial buffer is low and recovers to active", () => {
+    const video = createFakeVideo({
+      playbackRate: 1.0,
+      buffered: [[0, 1.0]],
+    });
+    const frames = createFrameDriver();
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => video.element,
+      getSpeed: () => 3.0,
+      onVideo: (state) => indicatorCalls.push(state),
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    assert.equal(override.start(), true);
+    frames.tick(0);
+    assert.equal(indicatorCalls.length, 0);
+    assert.equal(video.element.playbackRate, 1.0);
+
+    const startTime = readyTimestamp();
+    frames.tick(startTime);
+    assert.equal(video.element.playbackRate, 1.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "buffering" });
+
+    video.setBuffered([[0, 5.0]]);
+    frames.tick(startTime + 16);
+    assert.equal(video.element.playbackRate, 1.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "buffering" });
+
+    video.setBuffered([[0, 6.5]]);
+    frames.tick(startTime + 32);
+    assert.equal(video.element.playbackRate, 3.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
+
+    override.stop();
+    assert.equal(video.element.playbackRate, 1.0);
+    assert.equal(indicatorCalls.at(-1), null);
+  });
+
+  test("clears buffering Indicator on stop and when live target speed drops to or below baseRate", () => {
+    const video = createFakeVideo({
+      playbackRate: 1.5,
+      buffered: [[0, 1.0]],
+    });
+    let speed = 3.0;
+    const frames = createFrameDriver();
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => video.element,
+      getSpeed: () => speed,
+      onVideo: (state) => indicatorCalls.push(state),
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    const startTime = readyTimestamp();
+    assert.equal(override.start(), true);
+    frames.tick(startTime);
+    assert.equal(video.element.playbackRate, 1.5);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "buffering" });
+
+    override.stop();
+    assert.equal(video.element.playbackRate, 1.5);
+    assert.equal(indicatorCalls.at(-1), null);
+
+    const nextStartTime = readyTimestamp();
+    assert.equal(override.start(), true);
+    frames.tick(nextStartTime);
+    assert.equal(video.element.playbackRate, 1.5);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "buffering" });
+
+    speed = 1.5;
+    frames.tick(nextStartTime + 16);
+    assert.equal(video.element.playbackRate, 1.5);
+    assert.equal(indicatorCalls.at(-1), null);
+
+    override.stop();
+    assert.equal(video.element.playbackRate, 1.5);
+    assert.equal(indicatorCalls.at(-1), null);
+  });
+
+  test("hides the Indicator with low buffer when baseRate equals or exceeds speed", () => {
+    for (const [baseRate, speed] of [
+      [2.0, 2.0],
+      [2.5, 2.0],
+    ] as const) {
+      const video = createFakeVideo({
+        playbackRate: baseRate,
+        readyState: 2,
+        buffered: [],
+      });
+      const frames = createFrameDriver();
+      const indicatorCalls: Array<PlaybackIndicatorState> = [];
+      const override = createPlaybackOverride({
+        resolveVideo: () => video.element,
+        getSpeed: () => speed,
+        onVideo: (state) => indicatorCalls.push(state),
+        requestFrame: frames.requestFrame,
+        cancelFrame: frames.cancelFrame,
+      });
+
+      assert.equal(override.start(), true);
+      frames.tick(readyTimestamp());
+      assert.equal(video.element.playbackRate, baseRate);
+      assert.equal(
+        indicatorCalls.every((call) => call === null),
+        true,
+      );
+      assert.equal(indicatorCalls.at(-1), null);
+
+      override.stop();
+      assert.equal(video.element.playbackRate, baseRate);
+      assert.equal(
+        indicatorCalls.every((call) => call === null),
+        true,
+      );
+    }
   });
 
   test("restores the previous video rate and evaluates the new video on SPA swap", () => {
@@ -320,11 +452,11 @@ describe("createPlaybackOverride", () => {
     const videoC = createFakeVideo({ playbackRate: 1.25 });
     let current = videoA.element;
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => current,
       getSpeed: () => 2.0,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -333,7 +465,7 @@ describe("createPlaybackOverride", () => {
     assert.equal(override.start(), true);
     frames.tick(startTime);
     assert.equal(videoA.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), videoA.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: videoA.element, status: "active" });
 
     current = videoB.element;
     frames.tick(startTime + 16);
@@ -345,7 +477,7 @@ describe("createPlaybackOverride", () => {
     frames.tick(startTime + 32);
     assert.equal(videoB.element.playbackRate, 2.0);
     assert.equal(videoC.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), videoC.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: videoC.element, status: "active" });
 
     override.stop();
     assert.equal(videoC.element.playbackRate, 1.25);
@@ -356,11 +488,11 @@ describe("createPlaybackOverride", () => {
     const video = createFakeVideo({ playbackRate: 2.0, paused: true });
     let speed = 1.5;
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => speed,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -389,7 +521,7 @@ describe("createPlaybackOverride", () => {
     assert.equal(video.playCalls, 1);
     assert.equal(video.element.paused, false);
     assert.equal(video.element.playbackRate, 2.5);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     override.stop();
     assert.equal(video.element.playbackRate, 2.0);
@@ -402,11 +534,11 @@ describe("createPlaybackOverride", () => {
     const video = createFakeVideo({ playbackRate: 1.5 });
     let speed = 2.0;
     const frames = createFrameDriver();
-    const indicatorCalls: Array<HTMLVideoElement | null> = [];
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
     const override = createPlaybackOverride({
       resolveVideo: () => video.element,
       getSpeed: () => speed,
-      onVideo: (target) => indicatorCalls.push(target),
+      onVideo: (state) => indicatorCalls.push(state),
       requestFrame: frames.requestFrame,
       cancelFrame: frames.cancelFrame,
     });
@@ -415,7 +547,7 @@ describe("createPlaybackOverride", () => {
     assert.equal(override.start(), true);
     frames.tick(startTime);
     assert.equal(video.element.playbackRate, 2.0);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     speed = 1.2;
     frames.tick(startTime + 16);
@@ -425,7 +557,7 @@ describe("createPlaybackOverride", () => {
     speed = 2.5;
     frames.tick(startTime + 32);
     assert.equal(video.element.playbackRate, 2.5);
-    assert.equal(indicatorCalls.at(-1), video.element);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
 
     override.stop();
     assert.equal(video.element.playbackRate, 1.5);
