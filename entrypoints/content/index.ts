@@ -10,6 +10,7 @@ import {
   matchesKeybind,
   parseKeybind,
 } from "@/utils/keybind";
+import type { PlaybackIndicatorStatus } from "@/utils/playback-override";
 import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
 import { resolveVideo } from "@/utils/video-resolver";
 
@@ -46,6 +47,7 @@ export default defineContentScript({
     );
 
     const position = shallowRef<IndicatorPosition | null>(null);
+    const indicatorStatus = shallowRef<PlaybackIndicatorStatus>("active");
     const gestureSpeed = shallowRef<number | null>(null);
     const getEffectiveSpeed = () => gestureSpeed.value ?? settings.playbackSpeed;
     const wheelStepper = createWheelStepper();
@@ -57,7 +59,12 @@ export default defineContentScript({
         anchor: document.documentElement,
         onMount(container) {
           const app = createApp({
-            render: () => h(App, { speed: getEffectiveSpeed(), position: position.value }),
+            render: () =>
+              h(App, {
+                speed: getEffectiveSpeed(),
+                position: position.value,
+                status: indicatorStatus.value,
+              }),
           });
           app.mount(container);
           return app;
@@ -72,23 +79,26 @@ export default defineContentScript({
     const override = createPlaybackOverride({
       resolveVideo: () => resolveVideo(),
       getSpeed: getEffectiveSpeed,
-      onVideo(video) {
-        if (!video || !settings.showIndicator) {
+      onVideo(state) {
+        if (!state || !settings.showIndicator) {
           position.value = null;
+          indicatorStatus.value = "active";
           return;
         }
 
-        const next = computeIndicatorPosition(video.getBoundingClientRect(), {
+        const next = computeIndicatorPosition(state.video.getBoundingClientRect(), {
           width: window.innerWidth,
           height: window.innerHeight,
         });
         if (!next) {
           position.value = null;
+          indicatorStatus.value = "active";
           return;
         }
 
         const previous = position.value;
         if (previous?.x !== next.x || previous.y !== next.y) position.value = next;
+        indicatorStatus.value = state.status;
 
         indicatorMount ??= mountIndicator().catch((error: unknown) => {
           console.warn("SpeedHold could not mount its indicator.", error);
