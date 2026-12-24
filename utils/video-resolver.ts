@@ -37,6 +37,7 @@ export interface ResolveVideoOptions {
   readonly root?: TraversalRoot;
   readonly viewport?: ViewportSize;
   readonly getComputedStyle?: ComputedStyleLookup;
+  readonly pictureInPictureElement?: TraversalElement | null;
 }
 
 const HAVE_CURRENT_DATA =
@@ -174,14 +175,27 @@ function isBetterCandidate(
 
 export function resolveVideo(): HTMLVideoElement | null;
 export function resolveVideo(
-  options: Omit<ResolveVideoOptions, "root"> & { readonly root?: Document | ShadowRoot },
+  options: Omit<ResolveVideoOptions, "root" | "pictureInPictureElement"> & {
+    readonly root?: Document | ShadowRoot;
+    readonly pictureInPictureElement?: Element | null;
+  },
 ): HTMLVideoElement | null;
 export function resolveVideo<
   T extends VideoCandidate & TraversalElement = VideoCandidate & TraversalElement,
->(options: ResolveVideoOptions & { readonly root: TraversalRoot }): T | null;
+>(options: ResolveVideoOptions): T | null;
 export function resolveVideo(
   options: ResolveVideoOptions = {},
 ): (VideoCandidate & TraversalElement) | null {
+  const pictureInPictureElement: TraversalElement | null =
+    options.pictureInPictureElement !== undefined
+      ? options.pictureInPictureElement
+      : typeof document === "undefined"
+        ? null
+        : (document.pictureInPictureElement ?? null);
+  if (pictureInPictureElement && isVideoCandidate(pictureInPictureElement)) {
+    return pictureInPictureElement;
+  }
+
   const root = options.root ?? (typeof document === "undefined" ? null : document);
   if (!root) return null;
 
