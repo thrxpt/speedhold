@@ -281,4 +281,203 @@ describe("resolveVideo", () => {
     const root = makeRoot([nonMedia, xhtmlVideo]);
     assert.equal(resolveVideo<FakeVideo>({ root, viewport: VIEWPORT }), xhtmlVideo);
   });
+
+  test("resolves the Picture-in-Picture video over a larger visible playing video", () => {
+    const visiblePlaying = makeVideo("visible-playing", {
+      paused: false,
+      rect: makeRect(0, 0, 900, 700),
+    });
+    const pipVideo = makeVideo("pip", {
+      paused: true,
+      rect: makeRect(0, 0, 200, 150),
+    });
+
+    const root = makeRoot([visiblePlaying]);
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root,
+        viewport: VIEWPORT,
+        pictureInPictureElement: pipVideo,
+      }),
+      pipVideo,
+    );
+  });
+
+  test("resolves a Picture-in-Picture video with a zero-area rect even without root", () => {
+    const visiblePlaying = makeVideo("visible-playing", {
+      paused: false,
+      rect: makeRect(0, 0, 900, 700),
+    });
+    const pipVideo = makeVideo("pip-zero", {
+      paused: true,
+      rect: makeRect(0, 0, 0, 0),
+    });
+
+    const root = makeRoot([visiblePlaying]);
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root,
+        viewport: VIEWPORT,
+        pictureInPictureElement: pipVideo,
+      }),
+      pipVideo,
+    );
+    assert.equal(resolveVideo<FakeVideo>({ pictureInPictureElement: pipVideo }), pipVideo);
+  });
+
+  test("resolves an off-screen, CSS-hidden, or lowercase XHTML Picture-in-Picture video", () => {
+    const visiblePlaying = makeVideo("visible-playing", {
+      paused: false,
+      rect: makeRect(0, 0, 900, 700),
+    });
+    const offscreenPip = makeVideo("pip-offscreen", {
+      paused: true,
+      rect: makeRect(0, -1000, 640, 360),
+    });
+    const hiddenStyles = [
+      { display: "none", visibility: "visible" },
+      { display: "block", visibility: "hidden" },
+      { display: "block", visibility: "collapse" },
+    ];
+    const xhtmlPip = makeVideo("pip-xhtml", {
+      tagName: "video",
+      paused: true,
+      rect: makeRect(0, 0, 0, 0),
+    });
+
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root: makeRoot(),
+        viewport: VIEWPORT,
+        pictureInPictureElement: offscreenPip,
+      }),
+      offscreenPip,
+    );
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root: makeRoot([visiblePlaying]),
+        viewport: VIEWPORT,
+        pictureInPictureElement: offscreenPip,
+      }),
+      offscreenPip,
+    );
+
+    for (const style of hiddenStyles) {
+      const hiddenPip = makeVideo(`pip-${style.display}-${style.visibility}`, {
+        paused: true,
+        rect: makeRect(0, 0, 320, 180),
+      });
+      const styles = new Map<TraversalElement, { display: string; visibility: string }>([
+        [hiddenPip, style],
+        [visiblePlaying, { display: "block", visibility: "visible" }],
+      ]);
+      assert.equal(
+        resolveVideo<FakeVideo>({
+          root: makeRoot([visiblePlaying]),
+          viewport: VIEWPORT,
+          pictureInPictureElement: hiddenPip,
+          getComputedStyle: (element) => styles.get(element) ?? null,
+        }),
+        hiddenPip,
+      );
+    }
+
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root: makeRoot([visiblePlaying]),
+        viewport: VIEWPORT,
+        pictureInPictureElement: xhtmlPip,
+      }),
+      xhtmlPip,
+    );
+  });
+
+  test("falls back to normal DOM and shadow-root ranking when pictureInPictureElement is null or invalid", () => {
+    const slottedPaused = makeVideo("slotted-paused", {
+      paused: true,
+      rect: makeRect(0, 0, 600, 400),
+    });
+    const nestedPlaying = makeVideo("nested-playing", {
+      paused: false,
+      rect: makeRect(0, 0, 320, 180),
+    });
+    const host = makeElement("PLAYER-HOST", [slottedPaused], makeRoot([nestedPlaying]));
+    const root = makeRoot([host]);
+
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root,
+        viewport: VIEWPORT,
+        pictureInPictureElement: null,
+      }),
+      nestedPlaying,
+    );
+    assert.equal(
+      resolveVideo({
+        root: makeRoot(),
+        viewport: VIEWPORT,
+        pictureInPictureElement: null,
+      }),
+      null,
+    );
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root,
+        viewport: VIEWPORT,
+        pictureInPictureElement: makeElement("DIV"),
+      }),
+      nestedPlaying,
+    );
+    assert.equal(
+      resolveVideo<FakeVideo>({
+        root,
+        viewport: VIEWPORT,
+        pictureInPictureElement: makeElement("VIDEO"),
+      }),
+      nestedPlaying,
+    );
+  });
+
+  test("defaults to document.pictureInPictureElement when omitted and respects explicit null", () => {
+    const globalDocument = globalThis as { document?: unknown };
+    const hadDocument = "document" in globalDocument;
+    const previousDocument = globalDocument.document;
+    const visiblePlaying = makeVideo("visible-playing", {
+      paused: false,
+      rect: makeRect(0, 0, 800, 600),
+    });
+    const pipVideo = makeVideo("pip", {
+      paused: true,
+      rect: makeRect(0, 0, 0, 0),
+    });
+
+    try {
+      globalDocument.document = {
+        children: [visiblePlaying],
+        pictureInPictureElement: pipVideo,
+      };
+
+      assert.equal(resolveVideo(), pipVideo);
+      assert.equal(
+        resolveVideo<FakeVideo>({
+          root: makeRoot([visiblePlaying]),
+          viewport: VIEWPORT,
+          pictureInPictureElement: null,
+        }),
+        visiblePlaying,
+      );
+
+      globalDocument.document = {
+        children: [visiblePlaying],
+        pictureInPictureElement: undefined,
+      };
+      assert.equal(resolveVideo({ viewport: VIEWPORT }), visiblePlaying);
+    } finally {
+      if (hadDocument) {
+        globalDocument.document = previousDocument;
+      } else {
+        delete globalDocument.document;
+      }
+    }
+  });
 });
