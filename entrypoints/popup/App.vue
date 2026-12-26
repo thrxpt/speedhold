@@ -16,6 +16,7 @@ import {
   SPEED_NUMBER_LOCALE,
   SPEED_OPACITY_TIMING,
 } from "@/utils/speed-number";
+import type { PartialSettings } from "@/utils/storage";
 
 const platform = detectKeybindPlatform();
 const speed = ref(DEFAULT_CONFIG.playbackSpeed);
@@ -28,7 +29,20 @@ const isRecording = ref(false);
 const recordingPreviewParts = ref<readonly string[]>(["..."]);
 let recorder: KeybindRecorder | null = null;
 const isHydrating = ref(true);
-let unwatchDisabledHosts: (() => void) | undefined;
+let unwatchSettings: (() => void) | undefined;
+
+const persistSettings = (partial: PartialSettings): Promise<void> =>
+  writeSettings(partial).catch((error: unknown) => {
+    console.warn("SpeedHold could not save settings.", error);
+  });
+
+const speedWriter = createDebouncedWriter<number>((value) =>
+  persistSettings({ playbackSpeed: value }),
+);
+
+const handlePageHide = () => {
+  speedWriter.flush();
+};
 
 const formattedKeybindParts = computed(() => formatKeybindParts(keybind.value, platform));
 const keybindParts = computed(() =>
@@ -40,29 +54,28 @@ const keybindTitle = computed(() =>
     : formatKeybindDescription(keybind.value, platform),
 );
 
+const disabledHostSet = computed(() => createDisabledHostSet(disabledHosts.value));
 const isEnabledOnSite = computed(
-  () => currentHost.value !== null && !isHostDisabled(disabledHosts.value, currentHost.value),
+  () => currentHost.value !== null && !isHostDisabled(disabledHostSet.value, currentHost.value),
 );
 
 onMounted(async () => {
-  unwatchDisabledHosts = disabledHostsStorage.watch((hosts) => {
-    disabledHosts.value = normalizeDisabledHosts(hosts);
+  unwatchSettings = watchSettings({
+    disabledHosts(hosts) {
+      disabledHosts.value = hosts;
+    },
   });
+  window.addEventListener("pagehide", handlePageHide);
 
   try {
-    await ensureSettingsMigrated();
-    const [storedSpeed, storedKeybind, storedShowIndicator, storedDisabledHosts, tabs] =
-      await Promise.all([
-        playbackSpeedStorage.getValue(),
-        keybindStorage.getValue(),
-        showIndicatorStorage.getValue(),
-        disabledHostsStorage.getValue(),
-        browser.tabs.query({ active: true, currentWindow: true }).catch(() => []),
-      ]);
-    speed.value = storedSpeed;
-    keybind.value = storedKeybind;
-    showIndicator.value = storedShowIndicator;
-    disabledHosts.value = normalizeDisabledHosts(storedDisabledHosts);
+    const [storedSettings, tabs] = await Promise.all([
+      readSettings(),
+      browser.tabs.query({ active: true, currentWindow: true }).catch(() => []),
+    ]);
+    speed.value = storedSettings.playbackSpeed;
+    keybind.value = storedSettings.keybind;
+    showIndicator.value = storedSettings.showIndicator;
+    disabledHosts.value = storedSettings.disabledHosts;
     currentHost.value = extractHostFromUrl(tabs[0]?.url);
   } finally {
     await nextTick();
@@ -71,20 +84,10 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener("pagehide", handlePageHide);
+  speedWriter.flush();
   stopRecording();
-  unwatchDisabledHosts?.();
-});
-
-watch(speed, (newVal) => {
-  if (!isHydrating.value) playbackSpeedStorage.setValue(newVal);
-});
-
-watch(keybind, (newVal) => {
-  if (!isHydrating.value) keybindStorage.setValue(newVal);
-});
-
-watch(showIndicator, (newVal) => {
-  if (!isHydrating.value) showIndicatorStorage.setValue(newVal);
+  unwatchSettings?.();
 });
 
 watch(
@@ -94,39 +97,59 @@ watch(
   },
 );
 
-let disabledHostsSaveSeq = 0;
+const handleSpeedInput = (event: Event) => {
+  if (!(event.target instanceof HTMLInputElement)) return;
+  const nextSpeed = Number(event.target.value);
+  if (!Number.isFinite(nextSpeed)) return;
+  speed.value = nextSpeed;
+  if (!isHydrating.value) speedWriter.schedule(nextSpeed);
+};
 
-const persistDisabledHosts = async (nextHosts: string[], input?: HTMLInputElement) => {
-  const previousHosts = disabledHosts.value;
-  const saveSeq = ++disabledHostsSaveSeq;
-  disabledHosts.value = nextHosts;
+const handleSpeedChange = () => {
+  if (!isHydrating.value) speedWriter.flush();
+};
 
-  try {
-    await disabledHostsStorage.setValue(nextHosts);
-  } catch (error) {
-    console.warn("SpeedHold could not save disabled hosts.", error);
-    if (saveSeq !== disabledHostsSaveSeq) return;
-
-    const authoritative = await disabledHostsStorage.getValue().catch(() => previousHosts);
-    if (saveSeq !== disabledHostsSaveSeq) return;
-
-    disabledHosts.value = normalizeDisabledHosts(authoritative);
-    if (input && currentHost.value !== null) {
-      input.checked = !isHostDisabled(disabledHosts.value, currentHost.value);
-    }
-  }
+const handleOverlayToggle = (event: Event) => {
+  if (!(event.target instanceof HTMLInputElement)) return;
+  const visible = event.target.checked;
+  showIndicator.value = visible;
+  if (!isHydrating.value) void persistSettings({ showIndicator: visible });
 };
 
 const handleSiteToggle = async (event: Event) => {
   const host = currentHost.value;
   if (!host || !(event.target instanceof HTMLInputElement)) return;
-  const nextHosts = setHostDisabled(disabledHosts.value, host, !event.target.checked);
-  await persistDisabledHosts(nextHosts, event.target);
+  const checkbox = event.target;
+  const nextHosts = setHostDisabled(disabledHosts.value, host, !checkbox.checked);
+  const saved = await commitOptimisticSetting({
+    nextValue: nextHosts,
+    getCurrent: () => disabledHosts.value,
+    setCurrent: (hosts) => {
+      disabledHosts.value = hosts;
+    },
+    persist: (hosts) => writeSettings({ disabledHosts: hosts }),
+    onError: (error) => {
+      console.warn("SpeedHold could not save disabled hosts.", error);
+    },
+  });
+  if (!saved) {
+    checkbox.checked = !isHostDisabled(disabledHostSet.value, host);
+  }
 };
 
 const reenableHost = async (host: string) => {
   const nextHosts = setHostDisabled(disabledHosts.value, host, false);
-  await persistDisabledHosts(nextHosts);
+  await commitOptimisticSetting({
+    nextValue: nextHosts,
+    getCurrent: () => disabledHosts.value,
+    setCurrent: (hosts) => {
+      disabledHosts.value = hosts;
+    },
+    persist: (hosts) => writeSettings({ disabledHosts: hosts }),
+    onError: (error) => {
+      console.warn("SpeedHold could not save disabled hosts.", error);
+    },
+  });
 };
 
 const stopRecording = () => {
@@ -146,6 +169,7 @@ const applyRecorderResult = (result: RecorderResult) => {
   }
   if (result.status === "committed") {
     keybind.value = result.keybind;
+    if (!isHydrating.value) void persistSettings({ keybind: result.keybind });
   }
   stopRecording();
 };
@@ -188,18 +212,28 @@ const adjustSpeed = (delta: number) => {
   const newSpeed = Math.round((speed.value + delta) * 10) / 10;
   if (newSpeed >= 1 && newSpeed <= 5) {
     speed.value = newSpeed;
+    if (!isHydrating.value) speedWriter.schedule(newSpeed);
   }
 };
 
 const resetToDefaults = () => {
   stopRecording();
+  speedWriter.cancel();
   speed.value = DEFAULT_CONFIG.playbackSpeed;
   keybind.value = DEFAULT_CONFIG.keybind;
   showIndicator.value = DEFAULT_CONFIG.showIndicator;
+  if (!isHydrating.value) {
+    void persistSettings({
+      playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
+      keybind: DEFAULT_CONFIG.keybind,
+      showIndicator: DEFAULT_CONFIG.showIndicator,
+    });
+  }
 };
 
 const setPreset = (val: number) => {
   speed.value = val;
+  if (!isHydrating.value) speedWriter.flush(val);
 };
 </script>
 
@@ -242,7 +276,16 @@ const setPreset = (val: number) => {
             <Minus :size="14" />
           </button>
           <div class="slider-container">
-            <input type="range" v-model.number="speed" min="1" max="5" step="0.1" class="slider" />
+            <input
+              type="range"
+              :value="speed"
+              min="1"
+              max="5"
+              step="0.1"
+              class="slider"
+              @input="handleSpeedInput"
+              @change="handleSpeedChange"
+            />
           </div>
           <button
             @click="adjustSpeed(0.1)"
@@ -290,7 +333,7 @@ const setPreset = (val: number) => {
         <div class="setting-row">
           <span class="label">Overlay</span>
           <label class="switch">
-            <input type="checkbox" v-model="showIndicator" />
+            <input type="checkbox" :checked="showIndicator" @change="handleOverlayToggle" />
             <span class="switch-slider"></span>
           </label>
         </div>
