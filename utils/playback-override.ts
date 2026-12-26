@@ -1,4 +1,4 @@
-const MIN_HOLD_MS = 100;
+export const MIN_HOLD_MS = 100;
 const BOOST_MIN_BUFFER_SECONDS = 1;
 const BOOST_RESUME_BUFFER_SECONDS = 2;
 
@@ -102,12 +102,17 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     gesture.frameId = requestFrame(enforce);
   };
 
-  const start = () => {
+  const start = (options?: { readonly holdDelayMs?: number }) => {
     if (gesture || !deps.resolveVideo()) return false;
+
+    const holdDelayMs =
+      options?.holdDelayMs !== undefined && Number.isFinite(options.holdDelayMs)
+        ? Math.max(0, Math.min(MIN_HOLD_MS, options.holdDelayMs))
+        : MIN_HOLD_MS;
 
     gesture = {
       phase: "pending",
-      readyAt: performance.now() + MIN_HOLD_MS,
+      readyAt: performance.now() + holdDelayMs,
       frameId: requestFrame(enforce),
     };
     return true;

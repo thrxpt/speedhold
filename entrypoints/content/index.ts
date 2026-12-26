@@ -8,8 +8,14 @@ import {
   createFrameMessageHandler,
   createOutgoingGestureRelay,
   createSiteStatusTracker,
+  getSameOriginTopHostname,
+  isBackgroundToFrameMessage,
   isSiteStatusQueryResponse,
   isTopFrame,
+  isVideoFrameRegisterResponse,
+  RELAY_START_DELAY_MS,
+  shouldQueryInitialSiteStatus,
+  shouldReportInitialSiteStatus,
   TOP_FRAME_ID,
 } from "@/utils/frame-relay";
 import { computeIndicatorPosition, type IndicatorPosition } from "@/utils/indicator-position";
@@ -20,7 +26,7 @@ import {
   matchesKeybind,
   parseKeybind,
 } from "@/utils/keybind";
-import type { PlaybackIndicatorStatus } from "@/utils/playback-override";
+import { MIN_HOLD_MS, type PlaybackIndicatorStatus } from "@/utils/playback-override";
 import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
 import { resolveVideo } from "@/utils/video-resolver";
 
@@ -138,7 +144,15 @@ export default defineContentScript({
       },
     });
 
-    const outgoingRelay = createOutgoingGestureRelay({ send: sendToBackground });
+    const outgoingRelay = createOutgoingGestureRelay({
+      send: sendToBackground,
+      startDelayMs: RELAY_START_DELAY_MS,
+      getInitialSpeed: () => settings.playbackSpeed,
+      scheduleStepFlush(flush) {
+        const rafId = requestAnimationFrame(() => flush());
+        return () => cancelAnimationFrame(rafId);
+      },
+    });
     let localHeldKeybind: Keybind | undefined;
     const consumeShortcut = (event: KeyboardEvent) => {
       event.preventDefault();
@@ -154,12 +168,16 @@ export default defineContentScript({
       },
       hasLocalGesture: () => localHeldKeybind !== undefined,
       hasResolvedVideo: () => resolveVideo() !== null,
-      startRemoteOverride() {
+      startRemoteOverride(options) {
         gestureSpeed.value = null;
-        return override.start();
+        const holdDelayMs =
+          options?.elapsedMs !== undefined
+            ? Math.max(0, MIN_HOLD_MS - options.elapsedMs)
+            : undefined;
+        return override.start(holdDelayMs !== undefined ? { holdDelayMs } : undefined);
       },
-      stepRemoteSpeed(direction) {
-        gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+      stepRemoteSpeed(direction, steps) {
+        gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction, steps);
       },
       stopRemoteOverride() {
         gestureSpeed.value = null;
@@ -191,11 +209,67 @@ export default defineContentScript({
       outgoingRelay.stop();
     }
 
+    let siteStatusQueryInFlight = false;
+    const querySiteStatus = () => {
+      if (topFrame || siteStatusQueryInFlight || siteStatus.isTopStatusSynced()) return;
+      siteStatusQueryInFlight = true;
+      void sendToBackground({ type: "site-status-query" })
+        .then((response) => {
+          if (ctx.isInvalid || !isSiteStatusQueryResponse(response)) return;
+          if (response.frameId !== null) frameId = response.frameId;
+          if (response.siteStatus !== null) {
+            if (siteStatus.applyTopSiteStatus(response.siteStatus, { onlyIfUnsynced: true })) {
+              stopGesture();
+            }
+          }
+        })
+        .finally(() => {
+          siteStatusQueryInFlight = false;
+        });
+    };
+
+    let videoFrameRegisterPromise: Promise<number | undefined> | undefined;
+    const registerVideoFrame = (): Promise<number | undefined> => {
+      videoFrameRegisterPromise ??= sendToBackground({ type: "video-frame-register" }).then(
+        (response) => {
+          if (
+            ctx.isInvalid ||
+            !isVideoFrameRegisterResponse(response) ||
+            response.frameId === null
+          ) {
+            videoFrameRegisterPromise = undefined;
+            return undefined;
+          }
+          frameId = response.frameId;
+          return response.frameId;
+        },
+      );
+      return videoFrameRegisterPromise;
+    };
+
     const onRuntimeMessage = (
       message: unknown,
       _sender: unknown,
       sendResponse: (response?: unknown) => void,
     ) => {
+      if (
+        frameId === undefined &&
+        isBackgroundToFrameMessage(message) &&
+        message.type === "frame-gesture-probe"
+      ) {
+        if (siteStatus.isDisabled() || localHeldKeybind !== undefined || resolveVideo() === null) {
+          return;
+        }
+        void registerVideoFrame().then((resolvedFrameId) => {
+          if (resolvedFrameId !== undefined && resolvedFrameId !== message.originFrameId) {
+            sendResponse({ frameId: resolvedFrameId });
+          } else {
+            sendResponse(undefined);
+          }
+        });
+        return true;
+      }
+
       const result = frameMessages.handleMessage(message);
       if (result.handled) sendResponse(result.response);
     };
@@ -208,17 +282,53 @@ export default defineContentScript({
     });
 
     if (topFrame) {
-      reportSiteStatus();
+      if (shouldReportInitialSiteStatus(topFrame, siteStatus.isDisabled())) {
+        reportSiteStatus();
+      }
     } else {
-      void sendToBackground({ type: "site-status-query" }).then((response) => {
-        if (ctx.isInvalid || !isSiteStatusQueryResponse(response)) return;
-        if (response.frameId !== null) frameId = response.frameId;
-        if (response.siteStatus !== null) {
-          if (siteStatus.applyTopSiteStatus(response.siteStatus, { onlyIfUnsynced: true })) {
-            stopGesture();
+      const sameOriginTopHostname = getSameOriginTopHostname();
+      if (sameOriginTopHostname !== null) {
+        siteStatus.applyTopSiteStatus(
+          {
+            hostname: sameOriginTopHostname,
+            disabled: isHostDisabled(disabledHosts, sameOriginTopHostname),
+          },
+          { onlyIfUnsynced: true },
+        );
+      } else if (shouldQueryInitialSiteStatus(topFrame, sameOriginTopHostname, disabledHosts)) {
+        querySiteStatus();
+      }
+
+      if (document.getElementsByTagName("video").length > 0) {
+        void registerVideoFrame();
+      } else {
+        const mediaObserver = new AbortController();
+        const onMediaActivity = (event: Event) => {
+          if (videoFrameRegisterPromise) {
+            mediaObserver.abort();
+            return;
           }
-        }
-      });
+          const target = event.target;
+          if (
+            (typeof HTMLVideoElement !== "undefined" && target instanceof HTMLVideoElement) ||
+            document.getElementsByTagName("video").length > 0
+          ) {
+            mediaObserver.abort();
+            void registerVideoFrame();
+          }
+        };
+        ctx.addEventListener(document, "loadedmetadata", onMediaActivity, {
+          capture: true,
+          passive: true,
+          signal: mediaObserver.signal,
+        });
+        ctx.addEventListener(document, "play", onMediaActivity, {
+          capture: true,
+          passive: true,
+          signal: mediaObserver.signal,
+        });
+        ctx.onInvalidated(() => mediaObserver.abort());
+      }
     }
 
     ctx.onInvalidated(
@@ -230,9 +340,14 @@ export default defineContentScript({
     );
     ctx.onInvalidated(
       disabledHostsStorage.watch((hosts) => {
+        const prevDisabled = siteStatus.isDisabled();
         const disabled = siteStatus.applyDisabledHosts(hosts);
         if (disabled) stopGesture();
-        if (topFrame) reportSiteStatus();
+        if (topFrame) {
+          if (disabled !== prevDisabled) reportSiteStatus();
+        } else if (!siteStatus.isTopStatusSynced() && disabled) {
+          querySiteStatus();
+        }
       }),
     );
 
@@ -344,6 +459,11 @@ export default defineContentScript({
       { capture: true },
     );
     ctx.addEventListener(window, "blur", stopLocalAndOutgoingGesture);
+    ctx.addEventListener(window, "pageshow", (event) => {
+      if (event.persisted && topFrame && siteStatus.isDisabled()) {
+        reportSiteStatus();
+      }
+    });
     ctx.addEventListener(window, "pagehide", stopGesture);
     ctx.addEventListener(document, "visibilitychange", () => {
       if (document.hidden) stopGesture();
