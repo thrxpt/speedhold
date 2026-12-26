@@ -8,8 +8,8 @@ import {
   createDebouncedWriter,
   ensureSettingsMigrated,
   MIGRATION_DONE_STORAGE_KEY,
+  READ_SETTING_KEYS,
   readSettings,
-  SETTING_KEYS,
   type StorageChangeLike,
   type StorageChangeListener,
   watchSettings,
@@ -204,7 +204,7 @@ describe("readSettings", () => {
     const settings = await readSettings(fake.api);
 
     assert.equal(fake.calls.syncGet.length, 1);
-    assert.deepEqual(fake.calls.syncGet[0], [...SETTING_KEYS]);
+    assert.deepEqual(fake.calls.syncGet[0], [...READ_SETTING_KEYS]);
     assert.equal(fake.calls.localGet.length, 0);
     assert.deepEqual(settings, {
       playbackSpeed: 3.2,

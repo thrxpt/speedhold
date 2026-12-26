@@ -1,5 +1,18 @@
 import { DEFAULT_CONFIG } from "./config";
-import { normalizeDisabledHosts } from "./disabled-hosts";
+import {
+  createDisabledHostsStorage,
+  createShardedSettingsStorageAdapter,
+  decodeDisabledHostsFromSyncRecord,
+  DISABLED_HOSTS_CHUNKS_KEY,
+  DISABLED_HOSTS_PRIMARY_KEY,
+  type DisabledHostsStorage,
+  encodeDisabledHostsForSync,
+  getDisabledHostsChunkKey,
+  isDisabledHostsStorageKey,
+  type SyncStorageAreaLike,
+  type SyncStorageChange,
+  type SyncStorageChangeListener,
+} from "./disabled-hosts-storage";
 import {
   isStorageQuotaError,
   type LegacySettingKey,
@@ -28,6 +41,8 @@ export const SETTING_KEYS = [
   "showIndicator",
   "disabledHosts",
 ] as const satisfies readonly SettingKey[];
+
+export const READ_SETTING_KEYS = [...SETTING_KEYS, DISABLED_HOSTS_CHUNKS_KEY] as const;
 
 export const MIGRATION_DONE_STORAGE_KEY = "settingsMigratedToSync";
 export const SPEED_WRITE_DEBOUNCE_MS = 200;
@@ -83,6 +98,47 @@ function getDefaultStorageApi(): BrowserStorageApi {
   return browser.storage as unknown as BrowserStorageApi;
 }
 
+const shardedDisabledHostsStorages = new WeakMap<BrowserStorageApi, DisabledHostsStorage>();
+const knownShardedState = new WeakMap<BrowserStorageApi, boolean>();
+
+function getDisabledHostsStorage(storageApi: BrowserStorageApi): DisabledHostsStorage {
+  const existing = shardedDisabledHostsStorages.get(storageApi);
+  if (existing) return existing;
+
+  const listenerMap = new Map<SyncStorageChangeListener, StorageChangeListener>();
+  const syncArea: SyncStorageAreaLike = {
+    get: (keys) => storageApi.sync.get(keys ?? undefined),
+    set: (items) => storageApi.sync.set(items),
+    remove: (keys) => storageApi.sync.remove(keys),
+    onChanged: {
+      addListener(listener) {
+        const wrapped: StorageChangeListener = (changes, areaName) => {
+          if (areaName === "sync") listener(changes as Record<string, SyncStorageChange>);
+        };
+        listenerMap.set(listener, wrapped);
+        storageApi.onChanged.addListener(wrapped);
+      },
+      removeListener(listener) {
+        const wrapped = listenerMap.get(listener);
+        if (wrapped) {
+          listenerMap.delete(listener);
+          storageApi.onChanged.removeListener(wrapped);
+        }
+      },
+    },
+  };
+
+  const instance = createDisabledHostsStorage(syncArea, {
+    fallback: DEFAULT_CONFIG.disabledHosts,
+  });
+  shardedDisabledHostsStorages.set(storageApi, instance);
+  return instance;
+}
+
+function parseExtraChunkCount(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+}
+
 export function getDefaultSettings(): Settings {
   return {
     playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
@@ -123,12 +179,31 @@ export async function readSettings(
   storageApi: BrowserStorageApi = getDefaultStorageApi(),
 ): Promise<Settings> {
   try {
-    const raw = await storageApi.sync.get([...SETTING_KEYS]);
+    const raw = await storageApi.sync.get([...READ_SETTING_KEYS]);
+    const extraChunkCount = parseExtraChunkCount(raw[DISABLED_HOSTS_CHUNKS_KEY]);
+    knownShardedState.set(storageApi, extraChunkCount > 0);
+
+    let disabledHosts: string[];
+    if (extraChunkCount > 0) {
+      const chunkKeys: string[] = [];
+      for (let i = 1; i <= extraChunkCount; i++) {
+        chunkKeys.push(getDisabledHostsChunkKey(i));
+      }
+      const chunkRecord = await storageApi.sync.get(chunkKeys);
+      disabledHosts = decodeDisabledHostsFromSyncRecord({
+        [DISABLED_HOSTS_PRIMARY_KEY]: raw[DISABLED_HOSTS_PRIMARY_KEY],
+        [DISABLED_HOSTS_CHUNKS_KEY]: extraChunkCount,
+        ...chunkRecord,
+      }) ?? [...DEFAULT_CONFIG.disabledHosts];
+    } else {
+      disabledHosts = resolveDisabledHosts(raw.disabledHosts);
+    }
+
     return {
       playbackSpeed: resolvePlaybackSpeed(raw.playbackSpeed),
       keybind: resolveKeybind(raw.keybind),
       showIndicator: resolveShowIndicator(raw.showIndicator),
-      disabledHosts: resolveDisabledHosts(raw.disabledHosts),
+      disabledHosts,
     };
   } catch (error) {
     console.warn("SpeedHold could not read settings from sync storage.", error);
@@ -151,13 +226,15 @@ export async function writeSettings(
   if (partial.showIndicator !== undefined) {
     payload.showIndicator = partial.showIndicator;
   }
-  if (partial.disabledHosts !== undefined) {
-    payload.disabledHosts = normalizeDisabledHosts(partial.disabledHosts);
+
+  const hasSimpleWrites = Object.keys(payload).length > 0;
+  if (hasSimpleWrites) {
+    await storageApi.sync.set(payload);
   }
 
-  if (Object.keys(payload).length === 0) return;
-
-  await storageApi.sync.set(payload);
+  if (partial.disabledHosts !== undefined) {
+    await getDisabledHostsStorage(storageApi).setValue(partial.disabledHosts);
+  }
 }
 
 export function watchSettings(
@@ -171,6 +248,9 @@ export function watchSettings(
     callbacks.disabledHosts !== undefined;
   if (!hasAnyCallback) return () => {};
 
+  let active = true;
+  let disabledHostsReadSeq = 0;
+
   const listener: StorageChangeListener = (changes, areaName) => {
     if (areaName !== "sync") return;
 
@@ -183,13 +263,38 @@ export function watchSettings(
     if (callbacks.showIndicator && "showIndicator" in changes) {
       callbacks.showIndicator(resolveShowIndicator(changes.showIndicator.newValue));
     }
-    if (callbacks.disabledHosts && "disabledHosts" in changes) {
-      callbacks.disabledHosts(resolveDisabledHosts(changes.disabledHosts.newValue));
+    if (callbacks.disabledHosts) {
+      const changedKeys = Object.keys(changes).filter(isDisabledHostsStorageKey);
+      if (changedKeys.length > 0) {
+        const hasShardKeyChange = changedKeys.some((key) => key !== DISABLED_HOSTS_PRIMARY_KEY);
+        if (hasShardKeyChange) {
+          knownShardedState.set(
+            storageApi,
+            parseExtraChunkCount(changes[DISABLED_HOSTS_CHUNKS_KEY]?.newValue) > 0 ||
+              changedKeys.some(
+                (key) => key !== DISABLED_HOSTS_PRIMARY_KEY && key !== DISABLED_HOSTS_CHUNKS_KEY,
+              ),
+          );
+        }
+
+        if (!hasShardKeyChange && !knownShardedState.get(storageApi)) {
+          callbacks.disabledHosts(resolveDisabledHosts(changes.disabledHosts.newValue));
+        } else {
+          const seq = ++disabledHostsReadSeq;
+          const notify = callbacks.disabledHosts;
+          void getDisabledHostsStorage(storageApi)
+            .getValue()
+            .then((hosts) => {
+              if (!active || seq !== disabledHostsReadSeq) return;
+              notify(hosts);
+            })
+            .catch(() => {});
+        }
+      }
     }
   };
 
   storageApi.onChanged.addListener(listener);
-  let active = true;
 
   return () => {
     if (!active) return;
@@ -283,13 +388,14 @@ async function runSettingsMigration(storageApi: BrowserStorageApi): Promise<bool
 
   let prefetchedSync: Record<string, unknown> | null = null;
   try {
-    prefetchedSync = await storageApi.sync.get([...presentLocalKeys]);
+    prefetchedSync = await storageApi.sync.get([...presentLocalKeys, DISABLED_HOSTS_CHUNKS_KEY]);
   } catch {
     prefetchedSync = null;
   }
 
   const quotaFailedKeys = new Set<LegacySettingKey>();
-  const adapter: SettingsStorageAdapter = {
+  const shardedDisabledHosts = getDisabledHostsStorage(storageApi);
+  const baseAdapter: SettingsStorageAdapter = {
     async getItem(key) {
       const { area, rawKey } = splitStorageKey(key);
       if (area === "local") {
@@ -317,8 +423,37 @@ async function runSettingsMigration(storageApi: BrowserStorageApi): Promise<bool
       await storageApi[area].remove(rawKey);
     },
   };
+  const shardedAdapter = createShardedSettingsStorageAdapter(baseAdapter, {
+    async getStoredValue() {
+      if (
+        prefetchedSync !== null &&
+        parseExtraChunkCount(prefetchedSync[DISABLED_HOSTS_CHUNKS_KEY]) === 0
+      ) {
+        return decodeDisabledHostsFromSyncRecord(prefetchedSync);
+      }
+      return shardedDisabledHosts.getStoredValue();
+    },
+    async setValue(hosts) {
+      try {
+        if (prefetchedSync !== null && prefetchedSync[DISABLED_HOSTS_CHUNKS_KEY] === undefined) {
+          const encoded = encodeDisabledHostsForSync(hosts);
+          if (encoded.extraChunkCount === 0) {
+            await storageApi.sync.set(encoded.items);
+            return;
+          }
+        }
+        await shardedDisabledHosts.setValue(hosts);
+      } catch (error) {
+        if (isStorageQuotaError(error)) {
+          quotaFailedKeys.add("local:disabledHosts");
+        }
+        throw error;
+      }
+    },
+    removeValue: () => shardedDisabledHosts.removeValue(),
+  });
 
-  const { failedKeys } = await migrateLocalSettingsToSync(adapter);
+  const { failedKeys } = await migrateLocalSettingsToSync(shardedAdapter);
   if (failedKeys.length === 0) {
     await storageApi.local.set({ [MIGRATION_DONE_STORAGE_KEY]: true }).catch(() => {});
     return true;
