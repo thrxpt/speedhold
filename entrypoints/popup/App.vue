@@ -94,18 +94,39 @@ watch(
   },
 );
 
+let disabledHostsSaveSeq = 0;
+
+const persistDisabledHosts = async (nextHosts: string[], input?: HTMLInputElement) => {
+  const previousHosts = disabledHosts.value;
+  const saveSeq = ++disabledHostsSaveSeq;
+  disabledHosts.value = nextHosts;
+
+  try {
+    await disabledHostsStorage.setValue(nextHosts);
+  } catch (error) {
+    console.warn("SpeedHold could not save disabled hosts.", error);
+    if (saveSeq !== disabledHostsSaveSeq) return;
+
+    const authoritative = await disabledHostsStorage.getValue().catch(() => previousHosts);
+    if (saveSeq !== disabledHostsSaveSeq) return;
+
+    disabledHosts.value = normalizeDisabledHosts(authoritative);
+    if (input && currentHost.value !== null) {
+      input.checked = !isHostDisabled(disabledHosts.value, currentHost.value);
+    }
+  }
+};
+
 const handleSiteToggle = async (event: Event) => {
   const host = currentHost.value;
   if (!host || !(event.target instanceof HTMLInputElement)) return;
   const nextHosts = setHostDisabled(disabledHosts.value, host, !event.target.checked);
-  disabledHosts.value = nextHosts;
-  await disabledHostsStorage.setValue(nextHosts);
+  await persistDisabledHosts(nextHosts, event.target);
 };
 
 const reenableHost = async (host: string) => {
   const nextHosts = setHostDisabled(disabledHosts.value, host, false);
-  disabledHosts.value = nextHosts;
-  await disabledHostsStorage.setValue(nextHosts);
+  await persistDisabledHosts(nextHosts);
 };
 
 const stopRecording = () => {
