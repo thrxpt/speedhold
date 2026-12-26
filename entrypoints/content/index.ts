@@ -1,5 +1,4 @@
 import "@/assets/style.css";
-import "@fontsource-variable/outfit/wght.css";
 import { createApp, h, reactive, shallowRef } from "vue";
 
 import {

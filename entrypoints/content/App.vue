@@ -5,36 +5,64 @@ import type { PlaybackIndicatorStatus } from "@/utils/playback-override";
 
 import SpeedNumber from "./SpeedNumber.vue";
 
-defineProps<{
+const props = defineProps<{
   speed: number;
   position: { x: number; y: number } | null;
   status: PlaybackIndicatorStatus;
 }>();
 
 const wrapper = useTemplateRef<HTMLDivElement>("wrapper");
-const popover = typeof HTMLElement.prototype.showPopover === "function" ? "manual" : undefined;
+const hasPopover = typeof HTMLElement.prototype.showPopover === "function";
+const popover = hasPopover ? "manual" : undefined;
+const lastPosition = shallowRef(props.position ?? { x: 0, y: 0 });
 
-const showPopover = () => {
+watch(
+  () => props.position,
+  (next) => {
+    if (next && (next.x !== lastPosition.value.x || next.y !== lastPosition.value.y)) {
+      lastPosition.value = next;
+    }
+  },
+  { flush: "sync" },
+);
+
+const syncPopoverVisibility = (visible: boolean) => {
   const element = wrapper.value;
   if (!popover || !element) return;
 
+  if (visible) {
+    if (!element.matches(":popover-open")) element.showPopover();
+  } else if (element.matches(":popover-open")) {
+    element.hidePopover();
+  }
+};
+
+const promotePopover = () => {
+  const element = wrapper.value;
+  if (!popover || !element || !props.position) return;
+
   // Fullscreen may have entered the top layer above the open indicator.
-  element.hidePopover();
+  if (element.matches(":popover-open")) element.hidePopover();
   element.showPopover();
 };
 
-watchPostEffect(showPopover);
-onMounted(() => document.addEventListener("fullscreenchange", showPopover));
-onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover));
+watch([wrapper, () => props.position !== null], ([, visible]) => syncPopoverVisibility(visible), {
+  flush: "post",
+  immediate: true,
+});
+onMounted(() => document.addEventListener("fullscreenchange", promotePopover));
+onUnmounted(() => document.removeEventListener("fullscreenchange", promotePopover));
 </script>
 
 <template>
   <div
-    v-if="position"
+    v-show="hasPopover || Boolean(position)"
     ref="wrapper"
     class="wrapper"
     :popover="popover"
-    :style="{ left: `${position.x}px`, top: `${position.y}px` }"
+    :style="{
+      transform: `translate3d(${lastPosition.x}px, ${lastPosition.y}px, 0) translateX(-50%)`,
+    }"
     aria-hidden="true"
   >
     <div class="box" :data-status="status">
@@ -61,14 +89,16 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
 <style scoped>
 .wrapper {
   position: fixed;
-  inset: auto;
+  left: 0;
+  top: 0;
+  inset: 0 auto auto 0;
   margin: 0;
   border: 0;
   padding: 0;
   background: transparent;
   overflow: visible;
   pointer-events: none;
-  transform: translateX(-50%);
+  will-change: transform;
 }
 
 .wrapper::backdrop {
@@ -76,11 +106,8 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .wrapper {
-    animation: appear 0.15s ease-out;
-  }
-
   .box {
+    animation: appear 0.15s ease-out;
     transition: opacity 0.18s ease-out;
   }
 }
@@ -88,7 +115,7 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
 @keyframes appear {
   from {
     opacity: 0;
-    transform: translateX(-50%) scale(0.98);
+    transform: scale(0.98);
   }
 }
 
@@ -112,7 +139,12 @@ onUnmounted(() => document.removeEventListener("fullscreenchange", showPopover))
   color: var(--text);
   font-size: 20px;
   font-weight: 800;
-  font-family: "Outfit Variable", sans-serif;
+  font-family:
+    "Outfit Variable",
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
   font-variant-numeric: tabular-nums;
 }
 

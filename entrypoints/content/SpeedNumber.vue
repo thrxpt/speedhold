@@ -3,6 +3,7 @@ import NumberFlowLite, { type Format, formatToData, type Trend } from "number-fl
 
 import {
   attachNumberFlowHost,
+  DEFAULT_SPEED_NUMBER_FORMATTER,
   INDICATOR_SPEED_TIMING,
   SPEED_NUMBER_FORMAT,
   SPEED_NUMBER_LOCALE,
@@ -37,7 +38,11 @@ const props = withDefaults(
 );
 
 const host = useTemplateRef<HTMLSpanElement>("host");
-const formatter = computed(() => new Intl.NumberFormat(props.locales, props.format));
+const formatter = computed(() =>
+  props.locales === SPEED_NUMBER_LOCALE && props.format === SPEED_NUMBER_FORMAT
+    ? DEFAULT_SPEED_NUMBER_FORMATTER
+    : new Intl.NumberFormat(props.locales, props.format),
+);
 const data = computed(() => formatToData(props.value, formatter.value, undefined, props.suffix));
 
 let flow: NumberFlowLite | undefined;
