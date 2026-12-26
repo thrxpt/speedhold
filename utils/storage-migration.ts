@@ -28,7 +28,7 @@ export interface SettingsMigrationResult {
   failedKeys: LegacySettingKey[];
 }
 
-type ParseResult<T> = { ok: true; value: T } | { ok: false };
+export type ParseResult<T> = { ok: true; value: T } | { ok: false };
 
 interface SettingMigrationEntry {
   localKey: LegacySettingKey;
@@ -36,14 +36,19 @@ interface SettingMigrationEntry {
   parse: (value: unknown) => ParseResult<unknown>;
 }
 
-function parsePlaybackSpeed(value: unknown): ParseResult<number> {
+export function isStorageQuotaError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /QUOTA_BYTES(?:_PER_ITEM)?|QuotaExceededError|quota exceeded/i.test(message);
+}
+
+export function parsePlaybackSpeedSetting(value: unknown): ParseResult<number> {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > 5) {
     return { ok: false };
   }
   return { ok: true, value };
 }
 
-function parseKeybind(value: unknown): ParseResult<string> {
+export function parseKeybindSetting(value: unknown): ParseResult<string> {
   if (typeof value !== "string") {
     return { ok: false };
   }
@@ -54,14 +59,14 @@ function parseKeybind(value: unknown): ParseResult<string> {
   return { ok: true, value: trimmed };
 }
 
-function parseShowIndicator(value: unknown): ParseResult<boolean> {
+export function parseShowIndicatorSetting(value: unknown): ParseResult<boolean> {
   if (typeof value !== "boolean") {
     return { ok: false };
   }
   return { ok: true, value };
 }
 
-function parseDisabledHosts(value: unknown): ParseResult<string[]> {
+export function parseDisabledHostsSetting(value: unknown): ParseResult<string[]> {
   if (
     !Array.isArray(value) ||
     !value.every((entry): entry is string => typeof entry === "string")
@@ -75,22 +80,22 @@ export const SETTING_MIGRATIONS: readonly SettingMigrationEntry[] = [
   {
     localKey: LEGACY_SETTING_KEYS.playbackSpeed,
     syncKey: SYNC_SETTING_KEYS.playbackSpeed,
-    parse: parsePlaybackSpeed,
+    parse: parsePlaybackSpeedSetting,
   },
   {
     localKey: LEGACY_SETTING_KEYS.keybind,
     syncKey: SYNC_SETTING_KEYS.keybind,
-    parse: parseKeybind,
+    parse: parseKeybindSetting,
   },
   {
     localKey: LEGACY_SETTING_KEYS.showIndicator,
     syncKey: SYNC_SETTING_KEYS.showIndicator,
-    parse: parseShowIndicator,
+    parse: parseShowIndicatorSetting,
   },
   {
     localKey: LEGACY_SETTING_KEYS.disabledHosts,
     syncKey: SYNC_SETTING_KEYS.disabledHosts,
-    parse: parseDisabledHosts,
+    parse: parseDisabledHostsSetting,
   },
 ];
 

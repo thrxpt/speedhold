@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  createDisabledHostSet,
   extractHostFromUrl,
   isHostDisabled,
   normalizeDisabledHosts,
@@ -74,6 +75,17 @@ describe("isHostDisabled", () => {
     assert.equal(isHostDisabled(["youtube.com"], "   "), false);
     assert.equal(isHostDisabled(["youtube.com"], null), false);
     assert.equal(isHostDisabled(["youtube.com"], undefined), false);
+  });
+
+  test("supports O(1) Set-backed lookups via createDisabledHostSet", () => {
+    const hostSet = createDisabledHostSet([" YouTube.COM ", "", "   ", "example.com"]);
+    assert.equal(hostSet.size, 2);
+    assert.equal(isHostDisabled(hostSet, "youtube.com"), true);
+    assert.equal(isHostDisabled(hostSet, "  YOUTUBE.COM "), true);
+    assert.equal(isHostDisabled(hostSet, "example.com"), true);
+    assert.equal(isHostDisabled(hostSet, "vimeo.com"), false);
+    assert.equal(isHostDisabled(hostSet, ""), false);
+    assert.equal(isHostDisabled(hostSet, null), false);
   });
 });
 

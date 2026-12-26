@@ -4,6 +4,7 @@ import { browser } from "wxt/browser";
 
 import { detectKeybindPlatform } from "@/utils/keybind";
 import { MAX_SPEED, MIN_SPEED } from "@/utils/speed-step";
+import { readSettings, watchSettings, writeSettings } from "@/utils/storage";
 
 import {
   createPopupController,
@@ -56,14 +57,27 @@ function createSpacer(): HTMLLIElement {
 }
 
 function createBrowserPopupStoragePort(): PopupStoragePort {
+  const unwatchers = new Map<StorageChangedListener, () => void>();
   return {
-    getSync: (keys) => browser.storage.sync.get([...keys]),
-    setSync: (items: Partial<PopupSettings>) => browser.storage.sync.set(items),
+    getSync: async () => {
+      const settings = await readSettings();
+      return { ...settings };
+    },
+    setSync: (items: Partial<PopupSettings>) => writeSettings(items),
     addChangedListener: (listener: StorageChangedListener) => {
-      browser.storage.onChanged.addListener(listener);
+      const unwatch = watchSettings({
+        disabledHosts(hosts) {
+          listener({ disabledHosts: { newValue: hosts } }, "sync");
+        },
+      });
+      unwatchers.set(listener, unwatch);
     },
     removeChangedListener: (listener: StorageChangedListener) => {
-      browser.storage.onChanged.removeListener(listener);
+      const unwatch = unwatchers.get(listener);
+      if (unwatch) {
+        unwatchers.delete(listener);
+        unwatch();
+      }
     },
     queryActiveTabUrl: async () =>
       (await browser.tabs.query({ active: true, currentWindow: true }))[0]?.url ?? null,
