@@ -2,7 +2,7 @@ import { defineConfig } from "wxt";
 
 // See https://wxt.dev/api/config.html
 export default defineConfig({
-  modules: ["@wxt-dev/module-vue", "@wxt-dev/auto-icons"],
+  modules: ["@wxt-dev/auto-icons"],
   manifest: {
     name: "SpeedHold: Hold to Speed Up",
     permissions: ["storage", "activeTab"],
