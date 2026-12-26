@@ -29,6 +29,11 @@ export interface TraversalRoot {
   readonly children: ArrayLike<TraversalElement>;
 }
 
+export interface ResolvedVideo<T extends VideoCandidate & TraversalElement = HTMLVideoElement> {
+  readonly video: T;
+  readonly rect: VideoRect | null;
+}
+
 export type ComputedStyleLookup = (
   element: TraversalElement,
 ) => Pick<CSSStyleDeclaration, "display" | "visibility"> | null;
@@ -40,8 +45,22 @@ export interface ResolveVideoOptions {
   readonly pictureInPictureElement?: TraversalElement | null;
 }
 
+interface FastTraversalRoot extends TraversalRoot {
+  getElementsByTagName(qualifiedName: string): ArrayLike<TraversalElement>;
+}
+
+interface LinkedTraversalParent {
+  readonly lastElementChild: (TraversalElement & LinkedTraversalChild) | null;
+}
+
+interface LinkedTraversalChild {
+  readonly previousElementSibling: (TraversalElement & LinkedTraversalChild) | null;
+}
+
 const HAVE_CURRENT_DATA =
   typeof HTMLMediaElement === "undefined" ? 2 : HTMLMediaElement.HAVE_CURRENT_DATA;
+
+const SPEEDHOLD_UI_TAG = "SPEEDHOLD-UI";
 
 const CANDIDATE_TIER = {
   offscreenPlaying: 1,
@@ -53,6 +72,7 @@ type CandidateTier = (typeof CANDIDATE_TIER)[keyof typeof CANDIDATE_TIER];
 
 interface RankedVideoCandidate {
   readonly video: VideoCandidate & TraversalElement;
+  readonly rect: VideoRect;
   readonly tier: CandidateTier;
   readonly area: number;
 }
@@ -68,11 +88,38 @@ function isVideoCandidate(element: TraversalElement): element is VideoCandidate 
   );
 }
 
+function isSpeedHoldUiHost(element: TraversalElement): boolean {
+  return element.tagName.toUpperCase() === SPEEDHOLD_UI_TAG;
+}
+
 function getOpenShadowRoot(element: TraversalElement): TraversalRoot | null {
   const shadowRoot = element.shadowRoot;
   // Forms with a named control called "shadowRoot" expose that element here instead of a ShadowRoot.
   if (!shadowRoot || "tagName" in shadowRoot) return null;
   return shadowRoot;
+}
+
+function hasGetElementsByTagName(root: TraversalRoot): root is FastTraversalRoot {
+  return typeof (root as Partial<FastTraversalRoot>).getElementsByTagName === "function";
+}
+
+function pushChildrenInReverse(current: TraversalRoot, stack: TraversalRoot[]): void {
+  if ("lastElementChild" in current) {
+    let child = (current as TraversalRoot & LinkedTraversalParent).lastElementChild;
+    while (child) {
+      stack.push(child);
+      child = child.previousElementSibling;
+    }
+    return;
+  }
+
+  const children = current.children;
+  if (children && typeof children.length === "number") {
+    for (let index = children.length - 1; index >= 0; index--) {
+      const child = children[index];
+      if (child) stack.push(child);
+    }
+  }
 }
 
 function collectVideos(root: TraversalRoot): (VideoCandidate & TraversalElement)[] {
@@ -84,16 +131,12 @@ function collectVideos(root: TraversalRoot): (VideoCandidate & TraversalElement)
     const current = stack.pop();
     if (!current) continue;
 
-    const children = current.children;
-    if (children && typeof children.length === "number") {
-      for (let index = children.length - 1; index >= 0; index--) {
-        const child = children[index];
-        if (child) stack.push(child);
-      }
-    }
-
     if ("tagName" in current) {
       const element = current as TraversalElement;
+      if (isSpeedHoldUiHost(element)) continue;
+
+      pushChildrenInReverse(current, stack);
+
       if (isVideoCandidate(element)) videos.push(element);
 
       const shadowRoot = getOpenShadowRoot(element);
@@ -101,6 +144,66 @@ function collectVideos(root: TraversalRoot): (VideoCandidate & TraversalElement)
         visitedRoots.add(shadowRoot);
         stack.push(shadowRoot);
       }
+    } else {
+      pushChildrenInReverse(current, stack);
+    }
+  }
+
+  return videos;
+}
+
+function collectShadowVideos(root: TraversalRoot): (VideoCandidate & TraversalElement)[] {
+  const videos: (VideoCandidate & TraversalElement)[] = [];
+  const stack: TraversalRoot[] = [root];
+  const visitedRoots = new Set<object>([root]);
+  const shadowRoots: TraversalRoot[] = [];
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) continue;
+
+    if ("tagName" in current) {
+      const element = current as TraversalElement;
+      if (isSpeedHoldUiHost(element)) continue;
+
+      pushChildrenInReverse(current, stack);
+
+      const shadowRoot = getOpenShadowRoot(element);
+      if (shadowRoot && !visitedRoots.has(shadowRoot)) {
+        visitedRoots.add(shadowRoot);
+        shadowRoots.push(shadowRoot);
+      }
+    } else {
+      pushChildrenInReverse(current, stack);
+    }
+  }
+
+  if (shadowRoots.length === 0) return videos;
+
+  // Traverse discovered shadow roots (and any nested shadow roots) in DOM order.
+  for (let index = shadowRoots.length - 1; index >= 0; index--) {
+    stack.push(shadowRoots[index]);
+  }
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) continue;
+
+    if ("tagName" in current) {
+      const element = current as TraversalElement;
+      if (isSpeedHoldUiHost(element)) continue;
+
+      pushChildrenInReverse(current, stack);
+
+      if (isVideoCandidate(element)) videos.push(element);
+
+      const shadowRoot = getOpenShadowRoot(element);
+      if (shadowRoot && !visitedRoots.has(shadowRoot)) {
+        visitedRoots.add(shadowRoot);
+        stack.push(shadowRoot);
+      }
+    } else {
+      pushChildrenInReverse(current, stack);
     }
   }
 
@@ -133,59 +236,99 @@ function isHiddenByStyle(
   );
 }
 
-function rankVideoCandidate(
-  video: VideoCandidate & TraversalElement,
-  viewport: ViewportSize,
-  getComputedStyle: ComputedStyleLookup | undefined,
-): RankedVideoCandidate | null {
-  const rect = video.getBoundingClientRect();
-  if (!(rect.width > 0 && rect.height > 0)) return null;
-  if (isHiddenByStyle(video, getComputedStyle)) return null;
-
-  const visibleArea = getVisibleArea(rect, viewport);
-  const playing = isPlayingVideo(video);
-
-  if (visibleArea > 0) {
-    return {
-      video,
-      tier: playing ? CANDIDATE_TIER.visiblePlaying : CANDIDATE_TIER.visiblePaused,
-      area: visibleArea,
-    };
-  }
-
-  if (playing) {
-    return {
-      video,
-      tier: CANDIDATE_TIER.offscreenPlaying,
-      area: rect.width * rect.height,
-    };
-  }
-
-  return null;
-}
-
-function isBetterCandidate(
-  candidate: RankedVideoCandidate,
+function canBeatCandidate(
+  tier: CandidateTier,
+  area: number,
   current: RankedVideoCandidate | undefined,
 ): boolean {
   if (!current) return true;
-  if (candidate.tier !== current.tier) return candidate.tier > current.tier;
-  return candidate.area > current.area;
+  if (tier !== current.tier) return tier > current.tier;
+  return area > current.area;
 }
 
-export function resolveVideo(): HTMLVideoElement | null;
-export function resolveVideo(
+function rankVideoCandidate(
+  video: VideoCandidate & TraversalElement,
+  playing: boolean,
+  viewport: ViewportSize,
+  getComputedStyle: ComputedStyleLookup | undefined,
+  currentBest: RankedVideoCandidate | undefined,
+): RankedVideoCandidate | null {
+  if (!playing && currentBest?.tier === CANDIDATE_TIER.visiblePlaying) return null;
+
+  const rect = video.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return null;
+
+  const visibleArea = getVisibleArea(rect, viewport);
+
+  let tier: CandidateTier;
+  let area: number;
+  if (visibleArea > 0) {
+    tier = playing ? CANDIDATE_TIER.visiblePlaying : CANDIDATE_TIER.visiblePaused;
+    area = visibleArea;
+  } else if (playing) {
+    tier = CANDIDATE_TIER.offscreenPlaying;
+    area = rect.width * rect.height;
+  } else {
+    return null;
+  }
+
+  if (!canBeatCandidate(tier, area, currentBest)) return null;
+  if (isHiddenByStyle(video, getComputedStyle)) return null;
+
+  return { video, rect, tier, area };
+}
+
+function rankCandidateList(
+  candidates: ArrayLike<TraversalElement>,
+  viewport: ViewportSize,
+  getComputedStyle: ComputedStyleLookup | undefined,
+  initialBest: RankedVideoCandidate | undefined,
+): RankedVideoCandidate | undefined {
+  let best = initialBest;
+  let hasNonPlaying = false;
+
+  // Pass 1: rank actively playing candidates first. Once any visible playing video is found,
+  // all paused candidates can be skipped without calling getBoundingClientRect() or getComputedStyle().
+  for (let index = 0; index < candidates.length; index++) {
+    const element = candidates[index];
+    if (!element || !isVideoCandidate(element)) continue;
+
+    if (!isPlayingVideo(element)) {
+      hasNonPlaying = true;
+      continue;
+    }
+
+    const ranked = rankVideoCandidate(element, true, viewport, getComputedStyle, best);
+    if (ranked) best = ranked;
+  }
+
+  if (!hasNonPlaying || best?.tier === CANDIDATE_TIER.visiblePlaying) return best;
+
+  // Pass 2: rank non-playing candidates only when no visible playing video exists.
+  for (let index = 0; index < candidates.length; index++) {
+    const element = candidates[index];
+    if (!element || !isVideoCandidate(element) || isPlayingVideo(element)) continue;
+
+    const ranked = rankVideoCandidate(element, false, viewport, getComputedStyle, best);
+    if (ranked) best = ranked;
+  }
+
+  return best;
+}
+
+export function resolveVideoWithRect(): ResolvedVideo<HTMLVideoElement> | null;
+export function resolveVideoWithRect(
   options: Omit<ResolveVideoOptions, "root" | "pictureInPictureElement"> & {
     readonly root?: Document | ShadowRoot;
     readonly pictureInPictureElement?: Element | null;
   },
-): HTMLVideoElement | null;
-export function resolveVideo<
+): ResolvedVideo<HTMLVideoElement> | null;
+export function resolveVideoWithRect<
   T extends VideoCandidate & TraversalElement = VideoCandidate & TraversalElement,
->(options: ResolveVideoOptions): T | null;
-export function resolveVideo(
+>(options: ResolveVideoOptions): ResolvedVideo<T> | null;
+export function resolveVideoWithRect(
   options: ResolveVideoOptions = {},
-): (VideoCandidate & TraversalElement) | null {
+): ResolvedVideo<VideoCandidate & TraversalElement> | null {
   const pictureInPictureElement: TraversalElement | null =
     options.pictureInPictureElement !== undefined
       ? options.pictureInPictureElement
@@ -193,7 +336,7 @@ export function resolveVideo(
         ? null
         : (document.pictureInPictureElement ?? null);
   if (pictureInPictureElement && isVideoCandidate(pictureInPictureElement)) {
-    return pictureInPictureElement;
+    return { video: pictureInPictureElement, rect: null };
   }
 
   const root = options.root ?? (typeof document === "undefined" ? null : document);
@@ -212,10 +355,38 @@ export function resolveVideo(
       : undefined);
 
   let best: RankedVideoCandidate | undefined;
-  for (const video of collectVideos(root)) {
-    const ranked = rankVideoCandidate(video, viewport, getComputedStyle);
-    if (ranked && isBetterCandidate(ranked, best)) best = ranked;
+  if (hasGetElementsByTagName(root)) {
+    best = rankCandidateList(
+      root.getElementsByTagName("video"),
+      viewport,
+      getComputedStyle,
+      undefined,
+    );
+    if (best?.tier !== CANDIDATE_TIER.visiblePlaying) {
+      const shadowVideos = collectShadowVideos(root);
+      if (shadowVideos.length > 0) {
+        best = rankCandidateList(shadowVideos, viewport, getComputedStyle, best);
+      }
+    }
+  } else {
+    best = rankCandidateList(collectVideos(root), viewport, getComputedStyle, undefined);
   }
 
-  return best?.video ?? null;
+  return best ? { video: best.video, rect: best.rect } : null;
+}
+
+export function resolveVideo(): HTMLVideoElement | null;
+export function resolveVideo(
+  options: Omit<ResolveVideoOptions, "root" | "pictureInPictureElement"> & {
+    readonly root?: Document | ShadowRoot;
+    readonly pictureInPictureElement?: Element | null;
+  },
+): HTMLVideoElement | null;
+export function resolveVideo<
+  T extends VideoCandidate & TraversalElement = VideoCandidate & TraversalElement,
+>(options: ResolveVideoOptions): T | null;
+export function resolveVideo(
+  options: ResolveVideoOptions = {},
+): (VideoCandidate & TraversalElement) | null {
+  return resolveVideoWithRect(options)?.video ?? null;
 }
