@@ -3,6 +3,7 @@ import {
   type BadgeActionApi,
   handleBackgroundMessage,
 } from "@/utils/frame-relay";
+import { ensureSettingsMigrated } from "@/utils/storage";
 
 function sendToTab(
   tabId: number,
@@ -23,6 +24,14 @@ function sendToTab(
 export default defineBackground(() => {
   const action: BadgeActionApi | undefined = browser.action ?? browser.browserAction;
   const deps = { action, sendToTab };
+
+  browser.runtime.onInstalled.addListener(() => {
+    void ensureSettingsMigrated();
+  });
+
+  browser.runtime.onStartup?.addListener(() => {
+    void ensureSettingsMigrated();
+  });
 
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const result = handleBackgroundMessage(message, sender, deps);

@@ -31,15 +31,7 @@ export default defineContentScript({
   allFrames: true,
   cssInjectionMode: "ui",
   async main(ctx) {
-    await ensureSettingsMigrated();
-    if (ctx.isInvalid) return;
-
-    const [playbackSpeed, keybind, showIndicator, disabledHosts] = await Promise.all([
-      playbackSpeedStorage.getValue(),
-      keybindStorage.getValue(),
-      showIndicatorStorage.getValue(),
-      disabledHostsStorage.getValue(),
-    ]);
+    const initialSettings = await readSettings();
     if (ctx.isInvalid) return;
 
     const topFrame = isTopFrame();
@@ -47,7 +39,7 @@ export default defineContentScript({
     const siteStatus = createSiteStatusTracker({
       isTopFrame: topFrame,
       ownHostname: location.hostname,
-      initialDisabledHosts: disabledHosts,
+      initialDisabledHosts: initialSettings.disabledHosts,
     });
     const sendToBackground = (message: ContentToBackgroundMessage): Promise<unknown> => {
       try {
@@ -65,18 +57,12 @@ export default defineContentScript({
       });
     };
 
-    const settings = reactive({ playbackSpeed, keybind, showIndicator });
+    const settings = reactive({
+      playbackSpeed: initialSettings.playbackSpeed,
+      keybind: initialSettings.keybind,
+      showIndicator: initialSettings.showIndicator,
+    });
     let activeKeybind = parseKeybind(settings.keybind);
-    ctx.onInvalidated(
-      playbackSpeedStorage.watch((speed) => {
-        settings.playbackSpeed = speed;
-      }),
-    );
-    ctx.onInvalidated(
-      showIndicatorStorage.watch((visible) => {
-        settings.showIndicator = visible;
-      }),
-    );
 
     const position = shallowRef<IndicatorPosition | null>(null);
     const indicatorStatus = shallowRef<PlaybackIndicatorStatus>("active");
@@ -222,17 +208,24 @@ export default defineContentScript({
     }
 
     ctx.onInvalidated(
-      keybindStorage.watch((rawKeybind) => {
-        settings.keybind = rawKeybind;
-        activeKeybind = parseKeybind(rawKeybind);
-        stopGesture();
-      }),
-    );
-    ctx.onInvalidated(
-      disabledHostsStorage.watch((hosts) => {
-        const disabled = siteStatus.applyDisabledHosts(hosts);
-        if (disabled) stopGesture();
-        if (topFrame) reportSiteStatus();
+      watchSettings({
+        playbackSpeed(speed) {
+          settings.playbackSpeed = speed;
+        },
+        showIndicator(visible) {
+          settings.showIndicator = visible;
+        },
+        keybind(rawKeybind) {
+          settings.keybind = rawKeybind;
+          activeKeybind = parseKeybind(rawKeybind);
+          stopGesture();
+        },
+        disabledHosts(hosts) {
+          const prevDisabled = siteStatus.isDisabled();
+          const disabled = siteStatus.applyDisabledHosts(hosts);
+          if (disabled) stopGesture();
+          if (topFrame && disabled !== prevDisabled) reportSiteStatus();
+        },
       }),
     );
 
