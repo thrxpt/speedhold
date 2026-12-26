@@ -21,7 +21,7 @@ Looking up the current `<video>` node on demand (re-resolved per enforce tick), 
 _Avoid_: query, find, capture.
 
 **Indicator**:
-The overlay shown over the video while a gesture is active. Vue-owned; reads the override's active state. Lives at `entrypoints/content/App.vue`.
+The overlay shown over the video while a gesture is active. Vanilla Shadow DOM-owned; reads the override's active state. Lives at `entrypoints/content/indicator.ts`.
 _Avoid_: badge, overlay, HUD.
 
 **Settings**:

@@ -1,7 +1,3 @@
-import "@/assets/style.css";
-import "@fontsource-variable/outfit/wght.css";
-import { createApp, h, reactive, shallowRef } from "vue";
-
 import {
   canRelayToOtherFrames,
   type ContentToBackgroundMessage,
@@ -28,11 +24,7 @@ import {
   matchesKeybind,
   parseKeybind,
 } from "@/utils/keybind";
-import {
-  MIN_HOLD_MS,
-  type PlaybackIndicatorState,
-  type PlaybackIndicatorStatus,
-} from "@/utils/playback-override";
+import { MIN_HOLD_MS, type PlaybackIndicatorState } from "@/utils/playback-override";
 import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
 import {
   createResolvedRectCache,
@@ -41,12 +33,11 @@ import {
   type VideoRect,
 } from "@/utils/video-resolver";
 
-import App from "./App.vue";
+import { createIndicator } from "./indicator";
 
 export default defineContentScript({
   matches: ["<all_urls>"],
   allFrames: true,
-  cssInjectionMode: "ui",
   async main(ctx) {
     const initialSettings = await readSettings();
     if (ctx.isInvalid) return;
@@ -74,45 +65,17 @@ export default defineContentScript({
       });
     };
 
-    const settings = reactive({
-      playbackSpeed: initialSettings.playbackSpeed,
-      keybind: initialSettings.keybind,
-      showIndicator: initialSettings.showIndicator,
-    });
-    let activeKeybind = parseKeybind(settings.keybind);
-
-    const position = shallowRef<IndicatorPosition | null>(null);
-    const indicatorStatus = shallowRef<PlaybackIndicatorStatus>("active");
-    const gestureSpeed = shallowRef<number | null>(null);
-    const getEffectiveSpeed = () => gestureSpeed.value ?? settings.playbackSpeed;
+    let playbackSpeed = initialSettings.playbackSpeed;
+    let showIndicator = initialSettings.showIndicator;
+    let activeKeybind = parseKeybind(initialSettings.keybind);
+    let gestureSpeed: number | null = null;
+    const getEffectiveSpeed = () => gestureSpeed ?? playbackSpeed;
     const wheelStepper = createWheelStepper();
-    let indicatorMount: Promise<void> | undefined;
-    const mountIndicator = async () => {
-      const ui = await createShadowRootUi(ctx, {
-        name: "speedhold-ui",
-        position: "inline",
-        anchor: document.documentElement,
-        onMount(container) {
-          const app = createApp({
-            render: () =>
-              h(App, {
-                speed: getEffectiveSpeed(),
-                position: position.value,
-                status: indicatorStatus.value,
-              }),
-          });
-          app.mount(container);
-          return app;
-        },
-        onRemove(app) {
-          app?.unmount();
-        },
-      });
-      if (!ctx.isInvalid) ui.mount();
-    };
+    const indicator = createIndicator(ctx);
 
     const resolvedRectCache = createResolvedRectCache();
     let activeIndicatorState: PlaybackIndicatorState = null;
+    let lastIndicatorPosition: IndicatorPosition | null = null;
     let observedIndicatorVideo: HTMLVideoElement | null = null;
     let indicatorResizeObserver: ResizeObserver | null = null;
     let indicatorPositionFrameId: number | null = null;
@@ -120,9 +83,9 @@ export default defineContentScript({
 
     const updateIndicatorPosition = (rectOverride?: VideoRect | null) => {
       const state = activeIndicatorState;
-      if (!state || !settings.showIndicator) {
-        position.value = null;
-        indicatorStatus.value = "active";
+      if (!state || !showIndicator) {
+        lastIndicatorPosition = null;
+        indicator.hide();
         return;
       }
 
@@ -132,22 +95,21 @@ export default defineContentScript({
         height: window.innerHeight,
       });
       if (!next) {
-        position.value = null;
-        indicatorStatus.value = "active";
+        lastIndicatorPosition = null;
+        indicator.hide();
         return;
       }
 
-      const previous = position.value;
-      if (previous?.x !== next.x || previous.y !== next.y) position.value = next;
-      indicatorStatus.value = state.status;
-
-      indicatorMount ??= mountIndicator().catch((error: unknown) => {
-        console.warn("SpeedHold could not mount its indicator.", error);
+      lastIndicatorPosition = next;
+      indicator.show({
+        speed: getEffectiveSpeed(),
+        position: next,
+        status: state.status,
       });
     };
 
     const scheduleIndicatorPositionUpdate = () => {
-      if (indicatorPositionFrameId !== null || !activeIndicatorState || !settings.showIndicator) {
+      if (indicatorPositionFrameId !== null || !activeIndicatorState || !showIndicator) {
         return;
       }
       indicatorPositionFrameId = requestAnimationFrame(() => {
@@ -195,10 +157,10 @@ export default defineContentScript({
     };
 
     const syncIndicatorVisibility = (cachedRect: VideoRect | null = null) => {
-      if (!activeIndicatorState || !settings.showIndicator) {
+      if (!activeIndicatorState || !showIndicator) {
         detachIndicatorGeometryObservers();
-        position.value = null;
-        indicatorStatus.value = "active";
+        lastIndicatorPosition = null;
+        indicator.hide();
         return;
       }
 
@@ -215,16 +177,20 @@ export default defineContentScript({
         activeIndicatorState = state;
         const freshRect = resolvedRectCache.consumeForVideo(state?.video ?? null, previousVideo);
 
-        if (!state || !settings.showIndicator) {
+        if (!state || !showIndicator) {
           detachIndicatorGeometryObservers();
-          position.value = null;
-          indicatorStatus.value = "active";
+          lastIndicatorPosition = null;
+          indicator.hide();
           return;
         }
 
-        // If the tracked video did not change and we already have a position, only update status.
-        if (state.video === previousVideo && position.value !== null) {
-          indicatorStatus.value = state.status;
+        // If the tracked video did not change and we already have a position, only update status/speed.
+        if (state.video === previousVideo && lastIndicatorPosition !== null) {
+          indicator.show({
+            speed: getEffectiveSpeed(),
+            position: lastIndicatorPosition,
+            status: state.status,
+          });
           return;
         }
 
@@ -235,7 +201,7 @@ export default defineContentScript({
     const outgoingRelay = createOutgoingGestureRelay({
       send: sendToBackground,
       startDelayMs: RELAY_START_DELAY_MS,
-      getInitialSpeed: () => settings.playbackSpeed,
+      getInitialSpeed: () => playbackSpeed,
       scheduleStepFlush(flush) {
         const rafId = requestAnimationFrame(() => flush());
         return () => cancelAnimationFrame(rafId);
@@ -257,7 +223,7 @@ export default defineContentScript({
       hasLocalGesture: () => localHeldKeybind !== undefined,
       hasResolvedVideo: () => resolveVideo() !== null,
       startRemoteOverride(options) {
-        gestureSpeed.value = null;
+        gestureSpeed = null;
         const holdDelayMs =
           options?.elapsedMs !== undefined
             ? Math.max(0, MIN_HOLD_MS - options.elapsedMs)
@@ -265,18 +231,19 @@ export default defineContentScript({
         return override.start(holdDelayMs !== undefined ? { holdDelayMs } : undefined);
       },
       stepRemoteSpeed(direction, steps) {
-        gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction, steps);
+        gestureSpeed = stepSpeed(getEffectiveSpeed(), direction, steps);
+        indicator.setSpeed(gestureSpeed);
         override.sync();
       },
       stopRemoteOverride() {
-        gestureSpeed.value = null;
+        gestureSpeed = null;
         override.stop();
       },
     });
     const stopRemoteGesture = () => {
       if (!frameMessages.hasActiveRemoteGesture()) return;
       frameMessages.clearRemoteGesture();
-      gestureSpeed.value = null;
+      gestureSpeed = null;
       override.stop();
       syncGestureListeners();
     };
@@ -285,7 +252,7 @@ export default defineContentScript({
       localHeldKeybind = undefined;
       wheelStepper.reset();
       if (hadLocal) {
-        gestureSpeed.value = null;
+        gestureSpeed = null;
         override.stop();
       }
       outgoingRelay.stop();
@@ -294,7 +261,7 @@ export default defineContentScript({
     function stopGesture() {
       localHeldKeybind = undefined;
       frameMessages.clearRemoteGesture();
-      gestureSpeed.value = null;
+      gestureSpeed = null;
       wheelStepper.reset();
       override.stop();
       outgoingRelay.stop();
@@ -354,7 +321,8 @@ export default defineContentScript({
 
             const direction = getKeyStepDirection(event.code);
             if (direction !== 0) {
-              gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+              gestureSpeed = stepSpeed(getEffectiveSpeed(), direction);
+              indicator.setSpeed(gestureSpeed);
               override.sync();
               consumeShortcut(event);
             }
@@ -411,7 +379,8 @@ export default defineContentScript({
 
             const direction = wheelStepper.consume(event);
             if (direction !== 0) {
-              gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+              gestureSpeed = stepSpeed(getEffectiveSpeed(), direction);
+              indicator.setSpeed(gestureSpeed);
               override.sync();
             }
             return;
@@ -538,16 +507,16 @@ export default defineContentScript({
     ctx.onInvalidated(
       watchSettings({
         playbackSpeed(speed) {
-          settings.playbackSpeed = speed;
+          playbackSpeed = speed;
+          indicator.setSpeed(getEffectiveSpeed());
           override.sync();
         },
         showIndicator(visible) {
-          settings.showIndicator = visible;
+          showIndicator = visible;
           resolvedRectCache.clear();
           syncIndicatorVisibility();
         },
         keybind(rawKeybind) {
-          settings.keybind = rawKeybind;
           activeKeybind = parseKeybind(rawKeybind);
           stopGesture();
         },
