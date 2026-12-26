@@ -11,7 +11,7 @@
     "build:firefox": "wxt build -b firefox",
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox",
-    "compile": "vue-tsc --noEmit",
+    "compile": "tsc --noEmit",
     "postinstall": "wxt prepare",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
@@ -20,21 +20,15 @@
     "prepare": "husky"
   },
   "dependencies": {
-    "@fontsource-variable/outfit": "^5.2.8",
-    "@lucide/vue": "^1.11.0",
-    "@number-flow/vue": "^0.5.2",
-    "number-flow": "^0.6.2",
-    "vue": "^3.5.29"
+    "@fontsource-variable/outfit": "^5.2.8"
   },
   "devDependencies": {
     "@wxt-dev/auto-icons": "^1.1.1",
-    "@wxt-dev/module-vue": "^1.0.3",
     "husky": "^9.1.7",
     "lint-staged": "^16.4.0",
     "oxfmt": "^0.46.0",
     "oxlint": "^1.61.0",
     "typescript": "^5.9.3",
-    "vue-tsc": "^3.2.5",
     "wxt": "^0.20.25"
   },
   "lint-staged": {
