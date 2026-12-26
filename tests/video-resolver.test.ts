@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  createResolvedRectCache,
   resolveVideo,
+  resolveVideoWithRect,
   type TraversalElement,
   type TraversalRoot,
   type VideoCandidate,
@@ -479,5 +481,184 @@ describe("resolveVideo", () => {
         delete globalDocument.document;
       }
     }
+  });
+
+  test("uses light-DOM getElementsByTagName fast path without walking DOM children when a visible playing video exists", () => {
+    const pausedOffscreen = makeVideo("paused-offscreen", {
+      paused: true,
+      rect: makeRect(0, 1200, 640, 360),
+    });
+    const playingVisible = makeVideo("playing-visible", {
+      paused: false,
+      rect: makeRect(20, 20, 800, 450),
+    });
+
+    let childrenWalked = 0;
+    const fastRoot = {
+      get children() {
+        childrenWalked += 1;
+        return [makeElement("DIV", [pausedOffscreen, playingVisible])];
+      },
+      getElementsByTagName(tagName: string) {
+        assert.equal(tagName, "video");
+        return [pausedOffscreen, playingVisible];
+      },
+    };
+
+    const resolved = resolveVideo<FakeVideo>({ root: fastRoot, viewport: VIEWPORT });
+    assert.equal(resolved, playingVisible);
+    assert.equal(childrenWalked, 0);
+  });
+
+  test("falls back to shadow-DOM traversal when light-DOM fast path finds no visible playing video", () => {
+    const lightPaused = makeVideo("light-paused", {
+      paused: true,
+      rect: makeRect(0, 0, 800, 600),
+    });
+    const shadowPlaying = makeVideo("shadow-playing", {
+      paused: false,
+      rect: makeRect(40, 40, 320, 180),
+    });
+    const nestedHost = makeElement("NESTED-PLAYER", [], makeRoot([shadowPlaying]));
+    const outerHost = makeElement("OUTER-PLAYER", [lightPaused], makeRoot([nestedHost]));
+
+    const fastRoot = {
+      children: [outerHost],
+      getElementsByTagName() {
+        return [lightPaused];
+      },
+    };
+
+    const resolved = resolveVideo<FakeVideo>({ root: fastRoot, viewport: VIEWPORT });
+    assert.equal(resolved, shadowPlaying);
+  });
+
+  test("skips SpeedHold's own speedhold-ui shadow host during traversal", () => {
+    let speedholdShadowAccessed = 0;
+    const speedholdHost: TraversalElement = {
+      tagName: "SPEEDHOLD-UI",
+      children: [],
+      get shadowRoot() {
+        speedholdShadowAccessed += 1;
+        return makeRoot([makeVideo("inside-ui", { rect: makeRect(0, 0, 900, 700) })]);
+      },
+    };
+    const realVideo = makeVideo("real", { paused: true, rect: makeRect(0, 0, 400, 300) });
+
+    const root = makeRoot([speedholdHost, realVideo]);
+    assert.equal(resolveVideo<FakeVideo>({ root, viewport: VIEWPORT }), realVideo);
+    assert.equal(speedholdShadowAccessed, 0);
+
+    // Also skipped during light-DOM fast-path shadow fallback.
+    const fastRoot = {
+      children: [speedholdHost, realVideo],
+      getElementsByTagName() {
+        return [realVideo];
+      },
+    };
+    assert.equal(resolveVideo<FakeVideo>({ root: fastRoot, viewport: VIEWPORT }), realVideo);
+    assert.equal(speedholdShadowAccessed, 0);
+  });
+
+  test("skips getComputedStyle on offscreen paused videos and skips layout/style on paused videos when a visible playing video exists", () => {
+    let pausedRectCalls = 0;
+    const pausedVisible: FakeVideo = {
+      ...makeVideo("paused-visible", { paused: true, rect: makeRect(0, 0, 800, 600) }),
+      getBoundingClientRect() {
+        pausedRectCalls += 1;
+        return makeRect(0, 0, 800, 600);
+      },
+    };
+    const pausedOffscreen = makeVideo("paused-offscreen", {
+      paused: true,
+      rect: makeRect(0, 2000, 640, 360),
+    });
+    const playingVisible = makeVideo("playing-visible", {
+      paused: false,
+      rect: makeRect(10, 10, 400, 300),
+    });
+    const smallerPlaying = makeVideo("smaller-playing", {
+      paused: false,
+      rect: makeRect(10, 10, 200, 100),
+    });
+
+    const styledElements: TraversalElement[] = [];
+    const root = makeRoot([pausedVisible, pausedOffscreen, playingVisible, smallerPlaying]);
+    const resolved = resolveVideo<FakeVideo>({
+      root,
+      viewport: VIEWPORT,
+      getComputedStyle: (el) => {
+        styledElements.push(el);
+        return { display: "block", visibility: "visible" };
+      },
+    });
+
+    assert.equal(resolved, playingVisible);
+    assert.equal(pausedRectCalls, 0);
+    assert.deepEqual(styledElements, [playingVisible]);
+
+    // When only paused videos exist, offscreen paused videos never trigger getComputedStyle.
+    const pausedStyledElements: TraversalElement[] = [];
+    const pausedOnlyRoot = makeRoot([pausedOffscreen, pausedVisible]);
+    const resolvedPaused = resolveVideo<FakeVideo>({
+      root: pausedOnlyRoot,
+      viewport: VIEWPORT,
+      getComputedStyle: (el) => {
+        pausedStyledElements.push(el);
+        return { display: "block", visibility: "visible" };
+      },
+    });
+    assert.equal(resolvedPaused, pausedVisible);
+    assert.deepEqual(pausedStyledElements, [pausedVisible]);
+  });
+
+  test("resolveVideoWithRect returns the measured rect and leaves PiP rect null without measuring", () => {
+    const rect = makeRect(50, 80, 640, 360);
+    const playing = makeVideo("playing", { paused: false, rect });
+    const withRect = resolveVideoWithRect<FakeVideo>({
+      root: makeRoot([playing]),
+      viewport: VIEWPORT,
+    });
+    assert.deepEqual(withRect, { video: playing, rect });
+
+    let pipRectCalls = 0;
+    const pip: FakeVideo = {
+      ...makeVideo("pip", { paused: true }),
+      getBoundingClientRect() {
+        pipRectCalls += 1;
+        return makeRect(0, 0, 100, 100);
+      },
+    };
+    const pipResult = resolveVideoWithRect<FakeVideo>({ pictureInPictureElement: pip });
+    assert.deepEqual(pipResult, { video: pip, rect: null });
+    assert.equal(pipRectCalls, 0);
+  });
+
+  test("createResolvedRectCache reuses fresh rects on lock/swap and clears stale rects on same-video updates or toggles", () => {
+    const rectA = makeRect(10, 20, 640, 360);
+    const rectAStale = makeRect(10, 200, 640, 360);
+    const rectB = makeRect(30, 40, 800, 450);
+    const videoA = makeVideo("a", { rect: rectA });
+    const videoB = makeVideo("b", { rect: rectB });
+    const cache = createResolvedRectCache<FakeVideo>();
+
+    // Initial lock consumes the freshly recorded rect once and clears the cache.
+    assert.equal(cache.record({ video: videoA, rect: rectA }), videoA);
+    assert.deepEqual(cache.consumeForVideo(videoA, null), rectA);
+    assert.equal(cache.consumeForVideo(videoA, null), null);
+
+    // Same-video update (e.g. heartbeat re-resolve + status change) discards and clears the cached rect.
+    assert.equal(cache.record({ video: videoA, rect: rectAStale }), videoA);
+    assert.equal(cache.consumeForVideo(videoA, videoA), null);
+    assert.equal(cache.consumeForVideo(videoA, null), null);
+
+    // Explicit clear (e.g. showIndicator toggle) drops any unconsumed rect from a deduplicated heartbeat.
+    assert.equal(cache.record({ video: videoA, rect: rectAStale }), videoA);
+    cache.clear();
+    assert.equal(cache.consumeForVideo(videoA, null), null);
+
+    // Video swap consumes the new video's fresh rect cleanly.
+    assert.equal(cache.record({ video: videoB, rect: rectB }), videoB);
+    assert.deepEqual(cache.consumeForVideo(videoB, videoA), rectB);
   });
 });

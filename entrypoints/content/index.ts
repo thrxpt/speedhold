@@ -20,9 +20,14 @@ import {
   matchesKeybind,
   parseKeybind,
 } from "@/utils/keybind";
-import type { PlaybackIndicatorStatus } from "@/utils/playback-override";
+import type { PlaybackIndicatorState, PlaybackIndicatorStatus } from "@/utils/playback-override";
 import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
-import { resolveVideo } from "@/utils/video-resolver";
+import {
+  createResolvedRectCache,
+  resolveVideo,
+  resolveVideoWithRect,
+  type VideoRect,
+} from "@/utils/video-resolver";
 
 import App from "./App.vue";
 
@@ -67,16 +72,6 @@ export default defineContentScript({
 
     const settings = reactive({ playbackSpeed, keybind, showIndicator });
     let activeKeybind = parseKeybind(settings.keybind);
-    ctx.onInvalidated(
-      playbackSpeedStorage.watch((speed) => {
-        settings.playbackSpeed = speed;
-      }),
-    );
-    ctx.onInvalidated(
-      showIndicatorStorage.watch((visible) => {
-        settings.showIndicator = visible;
-      }),
-    );
 
     const position = shallowRef<IndicatorPosition | null>(null);
     const indicatorStatus = shallowRef<PlaybackIndicatorStatus>("active");
@@ -108,35 +103,140 @@ export default defineContentScript({
       if (!ctx.isInvalid) ui.mount();
     };
 
+    const resolvedRectCache = createResolvedRectCache();
+    let activeIndicatorState: PlaybackIndicatorState = null;
+    let observedIndicatorVideo: HTMLVideoElement | null = null;
+    let indicatorResizeObserver: ResizeObserver | null = null;
+    let indicatorPositionFrameId: number | null = null;
+    let geometryListenersAttached = false;
+
+    const updateIndicatorPosition = (rectOverride?: VideoRect | null) => {
+      const state = activeIndicatorState;
+      if (!state || !settings.showIndicator) {
+        position.value = null;
+        indicatorStatus.value = "active";
+        return;
+      }
+
+      const rect = rectOverride ?? state.video.getBoundingClientRect();
+      const next = computeIndicatorPosition(rect, {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
+      if (!next) {
+        position.value = null;
+        indicatorStatus.value = "active";
+        return;
+      }
+
+      const previous = position.value;
+      if (previous?.x !== next.x || previous.y !== next.y) position.value = next;
+      indicatorStatus.value = state.status;
+
+      indicatorMount ??= mountIndicator().catch((error: unknown) => {
+        console.warn("SpeedHold could not mount its indicator.", error);
+      });
+    };
+
+    const scheduleIndicatorPositionUpdate = () => {
+      if (indicatorPositionFrameId !== null || !activeIndicatorState || !settings.showIndicator) {
+        return;
+      }
+      indicatorPositionFrameId = requestAnimationFrame(() => {
+        indicatorPositionFrameId = null;
+        updateIndicatorPosition();
+      });
+    };
+
+    const detachIndicatorGeometryObservers = () => {
+      if (indicatorPositionFrameId !== null) {
+        cancelAnimationFrame(indicatorPositionFrameId);
+        indicatorPositionFrameId = null;
+      }
+      if (indicatorResizeObserver) {
+        indicatorResizeObserver.disconnect();
+        indicatorResizeObserver = null;
+      }
+      if (geometryListenersAttached) {
+        window.removeEventListener("scroll", scheduleIndicatorPositionUpdate, true);
+        window.removeEventListener("resize", scheduleIndicatorPositionUpdate);
+        document.removeEventListener("fullscreenchange", scheduleIndicatorPositionUpdate);
+        geometryListenersAttached = false;
+      }
+      observedIndicatorVideo = null;
+    };
+
+    const attachIndicatorGeometryObservers = (video: HTMLVideoElement) => {
+      if (observedIndicatorVideo === video && geometryListenersAttached) return;
+      detachIndicatorGeometryObservers();
+      observedIndicatorVideo = video;
+
+      if (typeof ResizeObserver !== "undefined") {
+        indicatorResizeObserver = new ResizeObserver(scheduleIndicatorPositionUpdate);
+        indicatorResizeObserver.observe(video);
+      }
+      window.addEventListener("scroll", scheduleIndicatorPositionUpdate, {
+        capture: true,
+        passive: true,
+      });
+      window.addEventListener("resize", scheduleIndicatorPositionUpdate, { passive: true });
+      document.addEventListener("fullscreenchange", scheduleIndicatorPositionUpdate, {
+        passive: true,
+      });
+      geometryListenersAttached = true;
+    };
+
+    const syncIndicatorVisibility = (cachedRect: VideoRect | null = null) => {
+      if (!activeIndicatorState || !settings.showIndicator) {
+        detachIndicatorGeometryObservers();
+        position.value = null;
+        indicatorStatus.value = "active";
+        return;
+      }
+
+      const video = activeIndicatorState.video;
+      attachIndicatorGeometryObservers(video);
+      updateIndicatorPosition(cachedRect);
+    };
+
     const override = createPlaybackOverride({
-      resolveVideo: () => resolveVideo(),
+      resolveVideo: () => resolvedRectCache.record(resolveVideoWithRect()),
       getSpeed: getEffectiveSpeed,
       onVideo(state) {
+        const previousVideo = activeIndicatorState?.video ?? null;
+        activeIndicatorState = state;
+        const freshRect = resolvedRectCache.consumeForVideo(state?.video ?? null, previousVideo);
+
         if (!state || !settings.showIndicator) {
+          detachIndicatorGeometryObservers();
           position.value = null;
           indicatorStatus.value = "active";
           return;
         }
 
-        const next = computeIndicatorPosition(state.video.getBoundingClientRect(), {
-          width: window.innerWidth,
-          height: window.innerHeight,
-        });
-        if (!next) {
-          position.value = null;
-          indicatorStatus.value = "active";
+        // If the tracked video did not change and we already have a position, only update status.
+        if (state.video === previousVideo && position.value !== null) {
+          indicatorStatus.value = state.status;
           return;
         }
 
-        const previous = position.value;
-        if (previous?.x !== next.x || previous.y !== next.y) position.value = next;
-        indicatorStatus.value = state.status;
-
-        indicatorMount ??= mountIndicator().catch((error: unknown) => {
-          console.warn("SpeedHold could not mount its indicator.", error);
-        });
+        syncIndicatorVisibility(freshRect);
       },
     });
+
+    ctx.onInvalidated(
+      playbackSpeedStorage.watch((speed) => {
+        settings.playbackSpeed = speed;
+        override.sync();
+      }),
+    );
+    ctx.onInvalidated(
+      showIndicatorStorage.watch((visible) => {
+        settings.showIndicator = visible;
+        resolvedRectCache.clear();
+        syncIndicatorVisibility();
+      }),
+    );
 
     const outgoingRelay = createOutgoingGestureRelay({ send: sendToBackground });
     let localHeldKeybind: Keybind | undefined;
@@ -160,6 +260,7 @@ export default defineContentScript({
       },
       stepRemoteSpeed(direction) {
         gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+        override.sync();
       },
       stopRemoteOverride() {
         gestureSpeed.value = null;
@@ -204,6 +305,7 @@ export default defineContentScript({
       try {
         browser.runtime.onMessage.removeListener(onRuntimeMessage);
       } catch {}
+      detachIndicatorGeometryObservers();
       stopGesture();
     });
 
@@ -251,6 +353,7 @@ export default defineContentScript({
           const direction = getKeyStepDirection(event.code);
           if (direction !== 0) {
             gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+            override.sync();
             consumeShortcut(event);
           }
           return;
@@ -309,6 +412,7 @@ export default defineContentScript({
           const direction = wheelStepper.consume(event);
           if (direction !== 0) {
             gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+            override.sync();
           }
           return;
         }
