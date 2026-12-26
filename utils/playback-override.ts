@@ -73,6 +73,25 @@ function isEventTargetVideo(video: HTMLVideoElement): boolean {
   );
 }
 
+function hasElementMutation(records: MutationRecord[]): boolean {
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    for (let j = 0; j < record.addedNodes.length; j++) {
+      const node = record.addedNodes[j];
+      if (node.nodeType === 1 && (node as Element).tagName.toUpperCase() !== "SPEEDHOLD-UI") {
+        return true;
+      }
+    }
+    for (let j = 0; j < record.removedNodes.length; j++) {
+      const node = record.removedNodes[j];
+      if (node.nodeType === 1 && (node as Element).tagName.toUpperCase() !== "SPEEDHOLD-UI") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function hasBufferedPlayback(video: HTMLVideoElement, requiredSeconds: number): boolean {
   if (video.seeking || video.readyState < getHaveFutureData()) return false;
 
@@ -129,6 +148,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
   let liveVideos: HTMLCollectionOf<HTMLVideoElement> | null = null;
   let lastLiveVideoCount = -1;
   let resolveDirty = false;
+  let domMutatedSinceResolve = false;
   let isApplyingRate = false;
   let hasReported = false;
   let lastReportedVideo: HTMLVideoElement | null = null;
@@ -246,6 +266,15 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     }
   };
 
+  const isShadowDomVideo = (video: HTMLVideoElement): boolean => {
+    if (typeof document === "undefined") return false;
+    if (typeof video.getRootNode === "function") {
+      const root = video.getRootNode();
+      return root !== document && root !== video;
+    }
+    return liveVideos !== null && liveVideos.length === 0;
+  };
+
   const detachMutationObserver = () => {
     if (mutationObserver) {
       mutationObserver.disconnect();
@@ -253,6 +282,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     }
     liveVideos = null;
     lastLiveVideoCount = -1;
+    domMutatedSinceResolve = false;
   };
 
   const attachMutationObserver = () => {
@@ -269,7 +299,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     if (!target) return;
 
     try {
-      mutationObserver = new MutationObserver(() => {
+      mutationObserver = new MutationObserver((records) => {
         if (!gesture || gesture.phase !== "active") return;
         const current = gesture.playback?.video;
         if (current && isDomTrackableVideo(current) && !current.isConnected) {
@@ -281,6 +311,10 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
           lastLiveVideoCount = liveVideos.length;
           resolveDirty = true;
           scheduleCoalescedCheck(0);
+          return;
+        }
+        if (current && isShadowDomVideo(current) && hasElementMutation(records)) {
+          domMutatedSinceResolve = true;
         }
       });
       mutationObserver.observe(target, { childList: true, subtree: true });
@@ -307,6 +341,10 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     if (resolveDirty) return true;
 
     if (liveVideos && liveVideos.length === 1 && liveVideos[0] === current) return false;
+
+    // Avoid repeated full-DOM shadow walks while a locked Shadow DOM video stays connected
+    // and playing with no light-DOM element mutations.
+    if (isShadowDomVideo(current) && !domMutatedSinceResolve) return false;
 
     return now - active.lastResolveAt >= RESOLVE_FALLBACK_INTERVAL_MS;
   };
@@ -372,6 +410,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     let video = active.playback?.video ?? null;
     if (shouldReResolveVideo(active, now)) {
       resolveDirty = false;
+      domMutatedSinceResolve = false;
       active.lastResolveAt = now;
       video = deps.resolveVideo();
       if (liveVideos) lastLiveVideoCount = liveVideos.length;
@@ -420,6 +459,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     lastReportedVideo = null;
     lastReportedStatus = null;
     resolveDirty = false;
+    domMutatedSinceResolve = false;
     rateChangeWindowStart = 0;
     rateChangeBurstCount = 0;
 

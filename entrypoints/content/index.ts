@@ -22,7 +22,12 @@ import {
 } from "@/utils/keybind";
 import type { PlaybackIndicatorState, PlaybackIndicatorStatus } from "@/utils/playback-override";
 import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
-import { resolveVideo, resolveVideoWithRect, type VideoRect } from "@/utils/video-resolver";
+import {
+  createResolvedRectCache,
+  resolveVideo,
+  resolveVideoWithRect,
+  type VideoRect,
+} from "@/utils/video-resolver";
 
 import App from "./App.vue";
 
@@ -98,7 +103,7 @@ export default defineContentScript({
       if (!ctx.isInvalid) ui.mount();
     };
 
-    let lastResolved: { video: HTMLVideoElement; rect: VideoRect | null } | null = null;
+    const resolvedRectCache = createResolvedRectCache();
     let activeIndicatorState: PlaybackIndicatorState = null;
     let observedIndicatorVideo: HTMLVideoElement | null = null;
     let indicatorResizeObserver: ResizeObserver | null = null;
@@ -181,7 +186,7 @@ export default defineContentScript({
       geometryListenersAttached = true;
     };
 
-    const syncIndicatorVisibility = () => {
+    const syncIndicatorVisibility = (cachedRect: VideoRect | null = null) => {
       if (!activeIndicatorState || !settings.showIndicator) {
         detachIndicatorGeometryObservers();
         position.value = null;
@@ -190,25 +195,19 @@ export default defineContentScript({
       }
 
       const video = activeIndicatorState.video;
-      const cachedRect = lastResolved?.video === video ? lastResolved.rect : null;
-      lastResolved = null;
       attachIndicatorGeometryObservers(video);
       updateIndicatorPosition(cachedRect);
     };
 
     const override = createPlaybackOverride({
-      resolveVideo: () => {
-        const resolved = resolveVideoWithRect();
-        lastResolved = resolved;
-        return resolved?.video ?? null;
-      },
+      resolveVideo: () => resolvedRectCache.record(resolveVideoWithRect()),
       getSpeed: getEffectiveSpeed,
       onVideo(state) {
         const previousVideo = activeIndicatorState?.video ?? null;
         activeIndicatorState = state;
+        const freshRect = resolvedRectCache.consumeForVideo(state?.video ?? null, previousVideo);
 
         if (!state || !settings.showIndicator) {
-          lastResolved = null;
           detachIndicatorGeometryObservers();
           position.value = null;
           indicatorStatus.value = "active";
@@ -221,7 +220,7 @@ export default defineContentScript({
           return;
         }
 
-        syncIndicatorVisibility();
+        syncIndicatorVisibility(freshRect);
       },
     });
 
@@ -234,6 +233,7 @@ export default defineContentScript({
     ctx.onInvalidated(
       showIndicatorStorage.watch((visible) => {
         settings.showIndicator = visible;
+        resolvedRectCache.clear();
         syncIndicatorVisibility();
       }),
     );

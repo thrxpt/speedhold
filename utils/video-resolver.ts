@@ -390,3 +390,25 @@ export function resolveVideo(
 ): (VideoCandidate & TraversalElement) | null {
   return resolveVideoWithRect(options)?.video ?? null;
 }
+
+export function createResolvedRectCache<
+  T extends VideoCandidate & TraversalElement = HTMLVideoElement,
+>() {
+  let cached: ResolvedVideo<T> | null = null;
+
+  return {
+    record(resolved: ResolvedVideo<T> | null): T | null {
+      cached = resolved;
+      return resolved?.video ?? null;
+    },
+    consumeForVideo(video: T | null, previousVideo: T | null): VideoRect | null {
+      const rect =
+        video !== null && video !== previousVideo && cached?.video === video ? cached.rect : null;
+      cached = null;
+      return rect;
+    },
+    clear() {
+      cached = null;
+    },
+  };
+}

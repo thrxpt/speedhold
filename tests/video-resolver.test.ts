@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  createResolvedRectCache,
   resolveVideo,
   resolveVideoWithRect,
   type TraversalElement,
@@ -631,5 +632,33 @@ describe("resolveVideo", () => {
     const pipResult = resolveVideoWithRect<FakeVideo>({ pictureInPictureElement: pip });
     assert.deepEqual(pipResult, { video: pip, rect: null });
     assert.equal(pipRectCalls, 0);
+  });
+
+  test("createResolvedRectCache reuses fresh rects on lock/swap and clears stale rects on same-video updates or toggles", () => {
+    const rectA = makeRect(10, 20, 640, 360);
+    const rectAStale = makeRect(10, 200, 640, 360);
+    const rectB = makeRect(30, 40, 800, 450);
+    const videoA = makeVideo("a", { rect: rectA });
+    const videoB = makeVideo("b", { rect: rectB });
+    const cache = createResolvedRectCache<FakeVideo>();
+
+    // Initial lock consumes the freshly recorded rect once and clears the cache.
+    assert.equal(cache.record({ video: videoA, rect: rectA }), videoA);
+    assert.deepEqual(cache.consumeForVideo(videoA, null), rectA);
+    assert.equal(cache.consumeForVideo(videoA, null), null);
+
+    // Same-video update (e.g. heartbeat re-resolve + status change) discards and clears the cached rect.
+    assert.equal(cache.record({ video: videoA, rect: rectAStale }), videoA);
+    assert.equal(cache.consumeForVideo(videoA, videoA), null);
+    assert.equal(cache.consumeForVideo(videoA, null), null);
+
+    // Explicit clear (e.g. showIndicator toggle) drops any unconsumed rect from a deduplicated heartbeat.
+    assert.equal(cache.record({ video: videoA, rect: rectAStale }), videoA);
+    cache.clear();
+    assert.equal(cache.consumeForVideo(videoA, null), null);
+
+    // Video swap consumes the new video's fresh rect cleanly.
+    assert.equal(cache.record({ video: videoB, rect: rectB }), videoB);
+    assert.deepEqual(cache.consumeForVideo(videoB, videoA), rectB);
   });
 });

@@ -678,9 +678,6 @@ describe("createPlaybackOverride", () => {
     const primaryBase = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
     let primaryConnected = true;
     const primary = Object.assign(primaryBase.element, {
-      get isConnected() {
-        return primaryConnected;
-      },
       ended: false,
       addEventListener(type: string, fn: () => void) {
         const set = listeners.get(type) ?? new Set();
@@ -691,6 +688,10 @@ describe("createPlaybackOverride", () => {
         listeners.get(type)?.delete(fn);
       },
     }) as unknown as HTMLVideoElement;
+    Object.defineProperty(primary, "isConnected", {
+      get: () => primaryConnected,
+      configurable: true,
+    });
     const emitPrimary = (type: string) => {
       for (const fn of listeners.get(type) ?? []) fn();
     };
@@ -820,6 +821,130 @@ describe("createPlaybackOverride", () => {
     assert.equal(indicatorCalls.at(-1), null);
     for (const set of listeners.values()) {
       assert.equal(set.size, 0);
+    }
+  });
+
+  test("skips redundant shadow-DOM re-resolution while locked shadow video stays connected and playing with no DOM mutations", () => {
+    const globalEnv = globalThis as { document?: unknown; MutationObserver?: unknown };
+    const hadDocument = "document" in globalEnv;
+    const previousDocument = globalEnv.document;
+    const hadMutationObserver = "MutationObserver" in globalEnv;
+    const previousMutationObserver = globalEnv.MutationObserver;
+
+    const observerState: { callback: ((records: MutationRecord[]) => void) | null } = {
+      callback: null,
+    };
+    const fakeShadowRoot = {};
+    const fakeDocument = {
+      documentElement: {},
+      pictureInPictureElement: null,
+      getElementsByTagName() {
+        return [] as unknown as HTMLCollectionOf<HTMLVideoElement>;
+      },
+    };
+
+    class FakeMutationObserver {
+      constructor(cb: (records: MutationRecord[]) => void) {
+        observerState.callback = cb;
+      }
+      observe() {}
+      disconnect() {
+        observerState.callback = null;
+      }
+    }
+
+    try {
+      globalEnv.document = fakeDocument;
+      globalEnv.MutationObserver = FakeMutationObserver;
+
+      const baseA = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
+      let connectedA = true;
+      const shadowVideoA = Object.assign(baseA.element, {
+        ended: false,
+        getRootNode() {
+          return fakeShadowRoot;
+        },
+      }) as unknown as HTMLVideoElement;
+      Object.defineProperty(shadowVideoA, "isConnected", {
+        get: () => connectedA,
+        configurable: true,
+      });
+
+      const baseB = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
+      const shadowVideoB = Object.assign(baseB.element, {
+        isConnected: true,
+        ended: false,
+        getRootNode() {
+          return fakeShadowRoot;
+        },
+      }) as unknown as HTMLVideoElement;
+
+      let currentTarget: HTMLVideoElement = shadowVideoA;
+      let resolveCalls = 0;
+      const frames = createFrameDriver();
+      const override = createPlaybackOverride({
+        resolveVideo: () => {
+          resolveCalls += 1;
+          return currentTarget;
+        },
+        getSpeed: () => 2.0,
+        onVideo: () => {},
+        requestFrame: frames.requestFrame,
+        cancelFrame: frames.cancelFrame,
+      });
+
+      const startTime = readyTimestamp();
+      assert.equal(override.start(), true);
+      frames.tick(startTime);
+      assert.equal(shadowVideoA.playbackRate, 2.0);
+      const callsAfterLock = resolveCalls;
+
+      // Across 3 seconds of ticks with no DOM mutations, no redundant shadow walks occur.
+      for (let i = 1; i <= 6; i++) {
+        frames.tick(startTime + i * 500);
+      }
+      assert.equal(resolveCalls, callsAfterLock);
+
+      // SpeedHold mounting its own <speedhold-ui> host does not trigger a shadow re-walk.
+      observerState.callback?.([
+        {
+          addedNodes: [{ nodeType: 1, tagName: "SPEEDHOLD-UI" }],
+          removedNodes: [],
+        } as unknown as MutationRecord,
+      ]);
+      frames.tick(startTime + 3600);
+      assert.equal(resolveCalls, callsAfterLock);
+
+      // A real light-DOM element mutation enables the next fallback re-resolve.
+      observerState.callback?.([
+        {
+          addedNodes: [{ nodeType: 1, tagName: "SHREDDIT-PLAYER" }],
+          removedNodes: [],
+        } as unknown as MutationRecord,
+      ]);
+      frames.tick(startTime + 4200);
+      assert.equal(resolveCalls, callsAfterLock + 1);
+
+      // Subsequent ticks without further mutations stay quiet again.
+      frames.tick(startTime + 4800);
+      frames.tick(startTime + 5400);
+      assert.equal(resolveCalls, callsAfterLock + 1);
+
+      // Removing the shadow video inside its own shadow root flips isConnected -> false and swaps immediately.
+      currentTarget = shadowVideoB;
+      connectedA = false;
+      frames.tick(startTime + 5416);
+      assert.equal(resolveCalls, callsAfterLock + 2);
+      assert.equal(shadowVideoA.playbackRate, 1.0);
+      assert.equal(shadowVideoB.playbackRate, 2.0);
+
+      override.stop();
+      assert.equal(shadowVideoB.playbackRate, 1.0);
+    } finally {
+      if (hadDocument) globalEnv.document = previousDocument;
+      else delete globalEnv.document;
+      if (hadMutationObserver) globalEnv.MutationObserver = previousMutationObserver;
+      else delete globalEnv.MutationObserver;
     }
   });
 });
