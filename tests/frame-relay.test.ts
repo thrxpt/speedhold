@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
+import { createDisabledHostSet } from "../utils/disabled-hosts";
 import {
   type BackgroundToFrameMessage,
   type BadgeActionApi,
@@ -526,6 +527,29 @@ describe("createSiteStatusTracker", () => {
       ),
       true,
     );
+  });
+
+  test("supports Set-backed hosts and only flips status for affected tabs across 50 tabs", () => {
+    const initialSet = createDisabledHostSet(["already-disabled.example"]);
+    const trackers = Array.from({ length: 50 }, (_, i) =>
+      createSiteStatusTracker({
+        isTopFrame: true,
+        ownHostname: `tab-${i}.example`,
+        initialDisabledHosts: initialSet,
+      }),
+    );
+
+    const nextSet = createDisabledHostSet(["already-disabled.example", "tab-7.example"]);
+    let reportedCount = 0;
+    for (const tracker of trackers) {
+      const prevDisabled = tracker.isDisabled();
+      const disabled = tracker.applyDisabledHosts(nextSet);
+      if (disabled !== prevDisabled) reportedCount++;
+    }
+
+    assert.equal(reportedCount, 1);
+    assert.equal(trackers[7]?.isDisabled(), true);
+    assert.equal(trackers[0]?.isDisabled(), false);
   });
 });
 

@@ -1,4 +1,4 @@
-import { isHostDisabled } from "./disabled-hosts";
+import { isHostDisabled, normalizeHost } from "./disabled-hosts";
 import type { Keybind } from "./keybind";
 import { LIVE_SPEED_STEP, type SpeedStepDirection, stepSpeed } from "./speed-step";
 
@@ -701,20 +701,21 @@ export function handleBackgroundMessage(
 export interface SiteStatusTrackerOptions {
   readonly isTopFrame: boolean;
   readonly ownHostname: string;
-  readonly initialDisabledHosts: readonly string[];
+  readonly initialDisabledHosts: ReadonlySet<string> | readonly string[];
 }
 
 export interface SiteStatusTracker {
   isDisabled(): boolean;
   isTopStatusSynced(): boolean;
   getOwnSiteStatus(): SiteStatus;
-  applyDisabledHosts(hosts: readonly string[]): boolean;
+  applyDisabledHosts(hosts: ReadonlySet<string> | readonly string[]): boolean;
   applyTopSiteStatus(status: SiteStatus, options?: { readonly onlyIfUnsynced?: boolean }): boolean;
 }
 
 export function createSiteStatusTracker(options: SiteStatusTrackerOptions): SiteStatusTracker {
+  const normalizedOwnHostname = normalizeHost(options.ownHostname);
   let syncedTopStatus: SiteStatus | null = null;
-  let disabled = isHostDisabled(options.initialDisabledHosts, options.ownHostname);
+  let disabled = isHostDisabled(options.initialDisabledHosts, normalizedOwnHostname);
 
   return {
     isDisabled: () => disabled,
@@ -722,7 +723,7 @@ export function createSiteStatusTracker(options: SiteStatusTrackerOptions): Site
     getOwnSiteStatus: () => ({ hostname: options.ownHostname, disabled }),
     applyDisabledHosts(hosts) {
       if (options.isTopFrame || syncedTopStatus === null) {
-        disabled = isHostDisabled(hosts, options.ownHostname);
+        disabled = isHostDisabled(hosts, normalizedOwnHostname);
         return disabled;
       }
 

@@ -4,6 +4,7 @@ import {
   createBackgroundRelayState,
   handleBackgroundMessage,
 } from "@/utils/frame-relay";
+import { ensureSettingsMigrated } from "@/utils/storage";
 
 const VIDEO_FRAMES_SESSION_KEY = "speedhold:videoFrames";
 
@@ -71,6 +72,14 @@ export default defineBackground(() => {
     if (state.clearTab(tabId)) {
       persistVideoFrames(state.exportVideoFramesSnapshot());
     }
+  });
+
+  browser.runtime.onInstalled.addListener(() => {
+    void ensureSettingsMigrated();
+  });
+
+  browser.runtime.onStartup?.addListener(() => {
+    void ensureSettingsMigrated();
   });
 
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
