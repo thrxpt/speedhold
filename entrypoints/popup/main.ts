@@ -85,9 +85,6 @@ function createBrowserPopupStoragePort(): PopupStoragePort {
 }
 
 function initPopup(): void {
-  const logoImg = byId<HTMLImageElement>("logo-img");
-  logoImg.src = browser.runtime.getURL("/icons/32.png");
-
   const resetBtn = byId<HTMLButtonElement>("reset-btn");
   const speedNumberEl = byId<HTMLSpanElement>("speed-number");
   const speedIntReel = byId<HTMLSpanElement>("speed-int-reel");

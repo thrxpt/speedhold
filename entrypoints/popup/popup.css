@@ -39,9 +39,6 @@ h1 {
   font-weight: 600;
   margin: 0;
   color: var(--text-dim);
-  display: flex;
-  align-items: center;
-  gap: 4px;
 }
 
 .reset-btn {
