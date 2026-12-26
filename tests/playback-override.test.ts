@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, test } from "node:test";
 
-import { createPlaybackOverride, type PlaybackIndicatorState } from "../utils/playback-override";
+import {
+  createPlaybackOverride,
+  hasBufferedPlayback,
+  type PlaybackIndicatorState,
+} from "../utils/playback-override";
 
 function createTimeRanges(ranges: Array<[number, number]>): TimeRanges {
   return {
@@ -97,6 +101,9 @@ function createFakeVideo(options: FakeVideoOptions = {}) {
     },
     setBuffered(ranges: Array<[number, number]>) {
       state.buffered = createTimeRanges(ranges);
+    },
+    setReadyState(value: number) {
+      state.readyState = value;
     },
   };
 }
@@ -562,5 +569,382 @@ describe("createPlaybackOverride", () => {
     override.stop();
     assert.equal(video.element.playbackRate, 1.5);
     assert.equal(indicatorCalls.at(-1), null);
+  });
+
+  test("hasBufferedPlayback uses O(log B) binary search on fragmented TimeRanges and bridges 5ms MSE micro-gaps", () => {
+    const ranges: Array<[number, number]> = [];
+    for (let i = 0; i < 4096; i++) {
+      ranges.push([i * 2, i * 2 + 1.5]);
+    }
+    ranges.push([8192.005, 8250]); // 5ms MSE/HLS segment boundary micro-gap at currentTime = 8192
+
+    let reads = 0;
+    const fragmented = {
+      seeking: false,
+      readyState: 4,
+      currentTime: 8192,
+      duration: 10000,
+      buffered: {
+        length: ranges.length,
+        start(index: number) {
+          reads += 1;
+          return ranges[index][0];
+        },
+        end(index: number) {
+          reads += 1;
+          return ranges[index][1];
+        },
+      },
+    } as unknown as HTMLVideoElement;
+
+    assert.equal(hasBufferedPlayback(fragmented, 4), true);
+    // Binary search on 4,097 ranges should need far fewer than 40 reads (vs ~8,194 for linear scan).
+    assert.equal(reads < 40, true);
+
+    // Bridges a 5ms micro-gap between consecutive buffered segments ahead of currentTime.
+    const bridged = createFakeVideo({
+      currentTime: 0,
+      buffered: [
+        [0, 1.5],
+        [1.505, 10],
+      ],
+    });
+    assert.equal(hasBufferedPlayback(bridged.element, 4), true);
+
+    // Does NOT bridge a real 0.5s gap or a far-future range.
+    const realHole = createFakeVideo({
+      currentTime: 0,
+      buffered: [
+        [0, 1.5],
+        [2.0, 10],
+      ],
+    });
+    assert.equal(hasBufferedPlayback(realHole.element, 4), false);
+
+    const futureOnly = createFakeVideo({
+      currentTime: 0,
+      buffered: [[1.0, 20]],
+    });
+    assert.equal(hasBufferedPlayback(futureOnly.element, 4), false);
+  });
+
+  test("enforces playbackRate immediately on ratechange with 0-frame lag and removes listeners on stop", () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const base = createFakeVideo({ playbackRate: 1.0 });
+    const domVideo = Object.assign(base.element, {
+      isConnected: true,
+      ended: false,
+      addEventListener(type: string, fn: () => void) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    }) as unknown as HTMLVideoElement;
+    const emit = (type: string) => {
+      for (const fn of listeners.get(type) ?? []) fn();
+    };
+
+    const frames = createFrameDriver();
+    const override = createPlaybackOverride({
+      resolveVideo: () => domVideo,
+      getSpeed: () => 2.5,
+      onVideo: () => {},
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    const startTime = readyTimestamp();
+    assert.equal(override.start(), true);
+    frames.tick(startTime);
+    assert.equal(domVideo.playbackRate, 2.5);
+
+    // Site resets playbackRate without waiting for the next frame tick.
+    domVideo.playbackRate = 1.0;
+    emit("ratechange");
+    assert.equal(domVideo.playbackRate, 2.5);
+
+    override.stop();
+    assert.equal(domVideo.playbackRate, 1.0);
+    for (const set of listeners.values()) {
+      assert.equal(set.size, 0);
+    }
+  });
+
+  test("keeps locked primary video during dropped-connection stall without hijacking ad video or re-resolving", () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const primaryBase = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
+    let primaryConnected = true;
+    const primary = Object.assign(primaryBase.element, {
+      ended: false,
+      addEventListener(type: string, fn: () => void) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    }) as unknown as HTMLVideoElement;
+    Object.defineProperty(primary, "isConnected", {
+      get: () => primaryConnected,
+      configurable: true,
+    });
+    const emitPrimary = (type: string) => {
+      for (const fn of listeners.get(type) ?? []) fn();
+    };
+
+    const adBase = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
+    const ad = Object.assign(adBase.element, {
+      isConnected: true,
+      ended: false,
+    }) as unknown as HTMLVideoElement;
+
+    let resolveCalls = 0;
+    let resolvedTarget: HTMLVideoElement = primary;
+    const frames = createFrameDriver();
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => {
+        resolveCalls += 1;
+        return resolvedTarget;
+      },
+      getSpeed: () => 2.0,
+      onVideo: (state) => indicatorCalls.push(state),
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    const startTime = readyTimestamp();
+    assert.equal(override.start(), true);
+    frames.tick(startTime);
+    assert.equal(primary.playbackRate, 2.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: primary, status: "active" });
+
+    // Network drops: primary readyState falls to 1 and resolveVideo() would return the playing sidebar ad.
+    resolvedTarget = ad;
+    const callsBeforeStall = resolveCalls;
+    primaryBase.setReadyState(1);
+    primaryBase.setBuffered([]);
+    emitPrimary("waiting");
+    emitPrimary("stalled");
+
+    // Even across 5 seconds of ticks, primary stays locked in buffering and ad is never hijacked.
+    for (let i = 1; i <= 50; i++) {
+      frames.tick(startTime + i * 100);
+    }
+    assert.equal(resolveCalls, callsBeforeStall);
+    assert.equal(primary.playbackRate, 1.0);
+    assert.equal(ad.playbackRate, 1.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: primary, status: "buffering" });
+
+    // Connection recovers on primary: boost resumes immediately on canplay.
+    primaryBase.setReadyState(4);
+    primaryBase.setBuffered([[0, 60]]);
+    emitPrimary("canplay");
+    assert.equal(primary.playbackRate, 2.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: primary, status: "active" });
+
+    // SPA disconnect immediately triggers re-resolution and hands off cleanly.
+    primaryConnected = false;
+    frames.tick(startTime + 5200);
+    assert.equal(resolveCalls, callsBeforeStall + 1);
+    assert.equal(primary.playbackRate, 1.0);
+    assert.equal(ad.playbackRate, 2.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: ad, status: "active" });
+
+    override.stop();
+    assert.equal(ad.playbackRate, 1.0);
+  });
+
+  test("event-driven mode without custom requestFrame activates, syncs speed, and cleans up without rAF", async () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const base = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
+    const domVideo = Object.assign(base.element, {
+      isConnected: true,
+      ended: false,
+      addEventListener(type: string, fn: () => void) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    }) as unknown as HTMLVideoElement;
+    const emit = (type: string) => {
+      for (const fn of listeners.get(type) ?? []) fn();
+    };
+
+    let speed = 2.0;
+    let resolveCalls = 0;
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => {
+        resolveCalls += 1;
+        return domVideo;
+      },
+      getSpeed: () => speed,
+      onVideo: (state) => indicatorCalls.push(state),
+    });
+
+    assert.equal(override.start(), true);
+    assert.equal(domVideo.playbackRate, 1.0);
+
+    // Wait past MIN_HOLD_MS (100ms).
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(domVideo.playbackRate, 2.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: domVideo, status: "active" });
+
+    // Live speed update via sync() applies immediately.
+    speed = 3.0;
+    override.sync();
+    assert.equal(domVideo.playbackRate, 3.0);
+
+    // Hostile rate reset defeated immediately via ratechange.
+    domVideo.playbackRate = 1.0;
+    emit("ratechange");
+    assert.equal(domVideo.playbackRate, 3.0);
+
+    // Waiting/buffering event transitions immediately without re-resolving.
+    const callsBeforeWait = resolveCalls;
+    base.setReadyState(2);
+    emit("waiting");
+    assert.equal(domVideo.playbackRate, 1.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: domVideo, status: "buffering" });
+    assert.equal(resolveCalls, callsBeforeWait);
+
+    override.stop();
+    assert.equal(domVideo.playbackRate, 1.0);
+    assert.equal(indicatorCalls.at(-1), null);
+    for (const set of listeners.values()) {
+      assert.equal(set.size, 0);
+    }
+  });
+
+  test("skips redundant shadow-DOM re-resolution while locked shadow video stays connected and playing with no DOM mutations", () => {
+    const globalEnv = globalThis as { document?: unknown; MutationObserver?: unknown };
+    const hadDocument = "document" in globalEnv;
+    const previousDocument = globalEnv.document;
+    const hadMutationObserver = "MutationObserver" in globalEnv;
+    const previousMutationObserver = globalEnv.MutationObserver;
+
+    const observerState: { callback: ((records: MutationRecord[]) => void) | null } = {
+      callback: null,
+    };
+    const fakeShadowRoot = {};
+    const fakeDocument = {
+      documentElement: {},
+      pictureInPictureElement: null,
+      getElementsByTagName() {
+        return [] as unknown as HTMLCollectionOf<HTMLVideoElement>;
+      },
+    };
+
+    class FakeMutationObserver {
+      constructor(cb: (records: MutationRecord[]) => void) {
+        observerState.callback = cb;
+      }
+      observe() {}
+      disconnect() {
+        observerState.callback = null;
+      }
+    }
+
+    try {
+      globalEnv.document = fakeDocument;
+      globalEnv.MutationObserver = FakeMutationObserver;
+
+      const baseA = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
+      let connectedA = true;
+      const shadowVideoA = Object.assign(baseA.element, {
+        ended: false,
+        getRootNode() {
+          return fakeShadowRoot;
+        },
+      }) as unknown as HTMLVideoElement;
+      Object.defineProperty(shadowVideoA, "isConnected", {
+        get: () => connectedA,
+        configurable: true,
+      });
+
+      const baseB = createFakeVideo({ playbackRate: 1.0, readyState: 4, buffered: [[0, 60]] });
+      const shadowVideoB = Object.assign(baseB.element, {
+        isConnected: true,
+        ended: false,
+        getRootNode() {
+          return fakeShadowRoot;
+        },
+      }) as unknown as HTMLVideoElement;
+
+      let currentTarget: HTMLVideoElement = shadowVideoA;
+      let resolveCalls = 0;
+      const frames = createFrameDriver();
+      const override = createPlaybackOverride({
+        resolveVideo: () => {
+          resolveCalls += 1;
+          return currentTarget;
+        },
+        getSpeed: () => 2.0,
+        onVideo: () => {},
+        requestFrame: frames.requestFrame,
+        cancelFrame: frames.cancelFrame,
+      });
+
+      const startTime = readyTimestamp();
+      assert.equal(override.start(), true);
+      frames.tick(startTime);
+      assert.equal(shadowVideoA.playbackRate, 2.0);
+      const callsAfterLock = resolveCalls;
+
+      // Across 3 seconds of ticks with no DOM mutations, no redundant shadow walks occur.
+      for (let i = 1; i <= 6; i++) {
+        frames.tick(startTime + i * 500);
+      }
+      assert.equal(resolveCalls, callsAfterLock);
+
+      // SpeedHold mounting its own <speedhold-ui> host does not trigger a shadow re-walk.
+      observerState.callback?.([
+        {
+          addedNodes: [{ nodeType: 1, tagName: "SPEEDHOLD-UI" }],
+          removedNodes: [],
+        } as unknown as MutationRecord,
+      ]);
+      frames.tick(startTime + 3600);
+      assert.equal(resolveCalls, callsAfterLock);
+
+      // A real light-DOM element mutation enables the next fallback re-resolve.
+      observerState.callback?.([
+        {
+          addedNodes: [{ nodeType: 1, tagName: "SHREDDIT-PLAYER" }],
+          removedNodes: [],
+        } as unknown as MutationRecord,
+      ]);
+      frames.tick(startTime + 4200);
+      assert.equal(resolveCalls, callsAfterLock + 1);
+
+      // Subsequent ticks without further mutations stay quiet again.
+      frames.tick(startTime + 4800);
+      frames.tick(startTime + 5400);
+      assert.equal(resolveCalls, callsAfterLock + 1);
+
+      // Removing the shadow video inside its own shadow root flips isConnected -> false and swaps immediately.
+      currentTarget = shadowVideoB;
+      connectedA = false;
+      frames.tick(startTime + 5416);
+      assert.equal(resolveCalls, callsAfterLock + 2);
+      assert.equal(shadowVideoA.playbackRate, 1.0);
+      assert.equal(shadowVideoB.playbackRate, 2.0);
+
+      override.stop();
+      assert.equal(shadowVideoB.playbackRate, 1.0);
+    } finally {
+      if (hadDocument) globalEnv.document = previousDocument;
+      else delete globalEnv.document;
+      if (hadMutationObserver) globalEnv.MutationObserver = previousMutationObserver;
+      else delete globalEnv.MutationObserver;
+    }
   });
 });
