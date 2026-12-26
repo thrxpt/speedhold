@@ -1,10 +1,17 @@
+import type NumberFlowLite from "number-flow/lite";
+
 import type { IndicatorPosition } from "@/utils/indicator-position";
 import type { PlaybackIndicatorStatus } from "@/utils/playback-override";
+import {
+  createSpeedNumberFlow,
+  DEFAULT_SPEED_NUMBER_FORMATTER,
+  formatSpeedNumberData,
+  INDICATOR_SPEED_TIMING,
+  SPEED_NUMBER_SUFFIX,
+} from "@/utils/speed-number";
 
 const HOST_TAG = "speedhold-ui";
 const SVG_NS = "http://www.w3.org/2000/svg";
-const SPEED_SUFFIX = "×";
-const DIGIT_COUNT = 10;
 const FAST_FORWARD_PATHS = [
   "M12 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 2.828l-6 6A2 2 0 0 1 12 18z",
   "M2 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 2.828l-6 6A2 2 0 0 1 2 18z",
@@ -63,48 +70,19 @@ export const INDICATOR_CSS = `:host {
   font-weight: 800;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-variant-numeric: tabular-nums;
-  line-height: 24px;
   user-select: none;
 }
 
-.digits {
-  display: inline-flex;
-  align-items: center;
+.speed-number {
+  --number-flow-mask-height: 0.2em;
+  --number-flow-mask-width: 0.2em;
+  margin-block: -2px;
 }
 
-.digit-slot {
-  display: inline-block;
-  height: 24px;
-  line-height: 24px;
-  overflow: hidden;
-  mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%);
-}
-
-.digit-reel {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  will-change: transform;
-}
-
-.digit-reel > span {
-  display: block;
-  height: 24px;
-  line-height: 24px;
-}
-
-.literal {
-  display: inline-block;
-  height: 24px;
-  line-height: 24px;
-}
-
-.suffix {
+.speed-number::part(suffix) {
   font-size: 18px;
   color: var(--text-dim);
   margin-left: 1px;
-  line-height: 24px;
 }
 
 .icon {
@@ -124,19 +102,11 @@ export const INDICATOR_CSS = `:host {
     animation: appear 0.15s ease-out;
     transition: opacity 0.18s ease-out;
   }
-
-  .digit-reel {
-    transition: transform 220ms cubic-bezier(0.23, 1, 0.32, 1);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .box {
     animation: none;
-    transition: none;
-  }
-
-  .digit-reel {
     transition: none;
   }
 }`;
@@ -160,39 +130,17 @@ export interface IndicatorController {
   isVisible(): boolean;
 }
 
-interface DigitSlotRef {
-  readonly reel: HTMLSpanElement;
-  digit: number;
-}
-
 interface MountedNodes {
   readonly host: HTMLElement;
   readonly wrapper: HTMLDivElement;
   readonly box: HTMLDivElement;
-  readonly digitsContainer: HTMLSpanElement;
+  readonly speedFlow: NumberFlowLite;
   readonly supportsPopover: boolean;
-  pattern: string;
-  digitSlots: DigitSlotRef[];
 }
-
-let speedFormatter: Intl.NumberFormat | undefined;
 
 export function formatSpeedValue(speed: number): string {
   const safe = Number.isFinite(speed) ? (Object.is(speed, -0) ? 0 : speed) : 0;
-  speedFormatter ??= new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: 1,
-    maximumFractionDigits: 1,
-  });
-  return speedFormatter.format(safe);
-}
-
-function isAsciiDigit(char: string): boolean {
-  const code = char.charCodeAt(0);
-  return code >= 48 && code <= 57;
-}
-
-function getDigitTransform(digit: number): string {
-  return `translate3d(0, -${digit * 10}%, 0)`;
+  return DEFAULT_SPEED_NUMBER_FORMATTER.format(safe);
 }
 
 function getPositionTransform(position: IndicatorPosition): string {
@@ -220,77 +168,6 @@ function createFastForwardIcon(doc: Document): SVGSVGElement {
   }
 
   return svg;
-}
-
-function createDigitSlot(
-  doc: Document,
-  digit: number,
-): { slot: HTMLSpanElement; ref: DigitSlotRef } {
-  const slot = doc.createElement("span");
-  slot.className = "digit-slot";
-
-  const reel = doc.createElement("span");
-  reel.className = "digit-reel";
-  reel.style.transform = getDigitTransform(digit);
-
-  for (let i = 0; i < DIGIT_COUNT; i++) {
-    const cell = doc.createElement("span");
-    cell.textContent = String(i);
-    reel.appendChild(cell);
-  }
-
-  slot.appendChild(reel);
-  return { slot, ref: { reel, digit } };
-}
-
-function computePattern(formatted: string): string {
-  let pattern = "";
-  for (let i = 0; i < formatted.length; i++) {
-    const char = formatted[i];
-    pattern += isAsciiDigit(char) ? "d" : char;
-  }
-  return pattern;
-}
-
-function renderFormattedSpeed(nodes: MountedNodes, doc: Document, formatted: string): void {
-  const nextPattern = computePattern(formatted);
-
-  if (nodes.pattern === nextPattern) {
-    let slotIndex = 0;
-    for (let i = 0; i < formatted.length; i++) {
-      const char = formatted[i];
-      if (!isAsciiDigit(char)) continue;
-
-      const digit = char.charCodeAt(0) - 48;
-      const slotRef = nodes.digitSlots[slotIndex++];
-      if (slotRef && slotRef.digit !== digit) {
-        slotRef.digit = digit;
-        slotRef.reel.style.transform = getDigitTransform(digit);
-      }
-    }
-    return;
-  }
-
-  nodes.digitsContainer.textContent = "";
-  const nextSlots: DigitSlotRef[] = [];
-
-  for (let i = 0; i < formatted.length; i++) {
-    const char = formatted[i];
-    if (isAsciiDigit(char)) {
-      const digit = char.charCodeAt(0) - 48;
-      const { slot, ref } = createDigitSlot(doc, digit);
-      nextSlots.push(ref);
-      nodes.digitsContainer.appendChild(slot);
-    } else {
-      const literal = doc.createElement("span");
-      literal.className = "literal";
-      literal.textContent = char;
-      nodes.digitsContainer.appendChild(literal);
-    }
-  }
-
-  nodes.pattern = nextPattern;
-  nodes.digitSlots = nextSlots;
 }
 
 export function createIndicator(
@@ -404,40 +281,39 @@ export function createIndicator(
     const speedEl = doc.createElement("div");
     speedEl.className = "speed";
 
-    const digitsContainer = doc.createElement("span");
-    digitsContainer.className = "digits";
+    const speedNumberEl = doc.createElement("span");
+    speedNumberEl.className = "speed-number";
+    speedNumberEl.setAttribute("data-will-change", "");
 
-    const suffix = doc.createElement("span");
-    suffix.className = "suffix";
-    suffix.textContent = SPEED_SUFFIX;
-
-    speedEl.appendChild(digitsContainer);
-    speedEl.appendChild(suffix);
+    speedEl.appendChild(speedNumberEl);
     box.appendChild(speedEl);
     box.appendChild(createFastForwardIcon(doc));
     wrapper.appendChild(box);
     shadowRoot.appendChild(wrapper);
 
-    const mounted: MountedNodes = {
-      host,
-      wrapper,
-      box,
-      digitsContainer,
-      supportsPopover,
-      pattern: "",
-      digitSlots: [],
-    };
+    const speedFlow = createSpeedNumberFlow(speedNumberEl, {
+      timing: INDICATOR_SPEED_TIMING,
+      animated: true,
+    });
+    const speedData = formatSpeedNumberData(state.speed, SPEED_NUMBER_SUFFIX);
+    speedFlow.data = speedData;
 
-    const formatted = formatSpeedValue(state.speed);
-    renderFormattedSpeed(mounted, doc, formatted);
     wrapper.style.transform = getPositionTransform(state.position);
 
     mountTarget.appendChild(host);
 
+    const mounted: MountedNodes = {
+      host,
+      wrapper,
+      box,
+      speedFlow,
+      supportsPopover,
+    };
+
     nodes = mounted;
     lastX = state.position.x;
     lastY = state.position.y;
-    lastSpeedText = formatted;
+    lastSpeedText = speedData.valueAsString;
     lastStatus = state.status;
 
     if (supportsPopover) {
@@ -499,21 +375,21 @@ export function createIndicator(
       nodes.box.dataset.status = state.status;
     }
 
-    const formatted = formatSpeedValue(state.speed);
-    if (formatted !== lastSpeedText) {
-      lastSpeedText = formatted;
-      renderFormattedSpeed(nodes, doc, formatted);
+    const speedData = formatSpeedNumberData(state.speed, SPEED_NUMBER_SUFFIX);
+    if (speedData.valueAsString !== lastSpeedText) {
+      lastSpeedText = speedData.valueAsString;
+      nodes.speedFlow.data = speedData;
     }
   };
 
   const setSpeed = (speed: number): void => {
     if (!nodes || destroyed || ctx?.isInvalid) return;
 
-    const formatted = formatSpeedValue(speed);
-    if (formatted === lastSpeedText) return;
+    const speedData = formatSpeedNumberData(speed, SPEED_NUMBER_SUFFIX);
+    if (speedData.valueAsString === lastSpeedText) return;
 
-    lastSpeedText = formatted;
-    renderFormattedSpeed(nodes, doc, formatted);
+    lastSpeedText = speedData.valueAsString;
+    nodes.speedFlow.data = speedData;
   };
 
   const destroy = (): void => {
