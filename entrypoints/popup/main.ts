@@ -3,6 +3,12 @@ import "./popup.css";
 import { browser } from "wxt/browser";
 
 import { detectKeybindPlatform } from "@/utils/keybind";
+import {
+  createSpeedNumberFlow,
+  formatSpeedNumberData,
+  POPUP_SPEED_TIMING,
+  SPEED_NUMBER_SUFFIX,
+} from "@/utils/speed-number";
 import { MAX_SPEED, MIN_SPEED } from "@/utils/speed-step";
 import { readSettings, watchSettings, writeSettings } from "@/utils/storage";
 
@@ -13,7 +19,6 @@ import {
   type PopupStoragePort,
   type StorageChangedListener,
 } from "./popup-controller";
-import { formatSpeedDigits } from "./speed-digits";
 import { computeVirtualWindow } from "./virtual-list";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -87,8 +92,10 @@ function createBrowserPopupStoragePort(): PopupStoragePort {
 function initPopup(): void {
   const resetBtn = byId<HTMLButtonElement>("reset-btn");
   const speedNumberEl = byId<HTMLSpanElement>("speed-number");
-  const speedIntReel = byId<HTMLSpanElement>("speed-int-reel");
-  const speedFracReel = byId<HTMLSpanElement>("speed-frac-reel");
+  const speedFlow = createSpeedNumberFlow(speedNumberEl, {
+    timing: POPUP_SPEED_TIMING,
+    animated: false,
+  });
   const decreaseBtn = byId<HTMLButtonElement>("decrease-btn");
   const increaseBtn = byId<HTMLButtonElement>("increase-btn");
   const speedSlider = byId<HTMLInputElement>("speed-slider");
@@ -218,10 +225,9 @@ function initPopup(): void {
   const render = (state: Readonly<PopupState>): void => {
     if (state.playbackSpeed !== lastRenderedSpeed) {
       lastRenderedSpeed = state.playbackSpeed;
-      const digits = formatSpeedDigits(state.playbackSpeed);
-      speedIntReel.style.setProperty("--digit", String(digits.integerDigit));
-      speedFracReel.style.setProperty("--digit", String(digits.fractionDigit));
-      speedNumberEl.setAttribute("aria-label", digits.label);
+      const speedData = formatSpeedNumberData(state.playbackSpeed, SPEED_NUMBER_SUFFIX);
+      speedFlow.data = speedData;
+      speedNumberEl.setAttribute("aria-label", speedData.valueAsString);
 
       const sliderValue = String(state.playbackSpeed);
       if (speedSlider.value !== sliderValue) speedSlider.value = sliderValue;
@@ -235,13 +241,7 @@ function initPopup(): void {
 
     if (state.isHydrating !== lastRenderedHydrating) {
       lastRenderedHydrating = state.isHydrating;
-      if (!state.isHydrating) {
-        // Flush layout once so hydrated digit positions commit before enabling CSS transitions
-        void speedNumberEl.offsetHeight;
-        speedNumberEl.dataset.animated = "true";
-      } else {
-        speedNumberEl.dataset.animated = "false";
-      }
+      speedFlow.animated = !state.isHydrating;
     }
 
     syncRecordingListeners(state.isRecording);
