@@ -1,5 +1,4 @@
 const EDITABLE_SELECTOR = 'input, textarea, select, [role="textbox"]';
-const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 
 export interface EditableNodeLike {
   readonly tagName?: string;
@@ -14,41 +13,76 @@ export interface KeyEventTargetLike {
   readonly composedPath?: () => ReadonlyArray<EventTarget | EditableNodeLike>;
 }
 
-function matchesEditableControl(node: EditableNodeLike): boolean {
-  if (typeof node.tagName === "string" && EDITABLE_TAGS.has(node.tagName.toUpperCase())) {
+function isEditableTagName(tagName: string): boolean {
+  switch (tagName) {
+    case "INPUT":
+    case "TEXTAREA":
+    case "SELECT":
+    case "input":
+    case "textarea":
+    case "select":
+      return true;
+    default: {
+      const length = tagName.length;
+      if (length !== 5 && length !== 6 && length !== 8) return false;
+      const upper = tagName.toUpperCase();
+      return upper === "INPUT" || upper === "TEXTAREA" || upper === "SELECT";
+    }
+  }
+}
+
+function isTextboxRole(role: string | null): boolean {
+  if (!role) return false;
+  if (role === "textbox") return true;
+  return role.trim().toLowerCase() === "textbox";
+}
+
+function matchesEditableControlDirect(node: EditableNodeLike): boolean {
+  const tagName = node.tagName;
+  const hasTagName = typeof tagName === "string";
+  if (hasTagName && isEditableTagName(tagName)) {
     return true;
   }
-  if (
-    typeof node.getAttribute === "function" &&
-    node.getAttribute("role")?.trim().toLowerCase() === "textbox"
-  ) {
+
+  const hasGetAttribute = typeof node.getAttribute === "function";
+  if (hasGetAttribute && isTextboxRole(node.getAttribute("role"))) {
     return true;
   }
-  if (typeof node.matches === "function" && node.matches(EDITABLE_SELECTOR)) {
-    return true;
+
+  if ((!hasTagName || !hasGetAttribute) && typeof node.matches === "function") {
+    return node.matches(EDITABLE_SELECTOR);
   }
-  if (typeof node.closest === "function" && node.closest(EDITABLE_SELECTOR) !== null) {
-    return true;
-  }
+
   return false;
 }
 
 export function isEditableTarget(event: KeyEventTargetLike): boolean {
-  const path = typeof event.composedPath === "function" ? event.composedPath() : [];
-  const candidates = path.length > 0 ? path : event.target ? [event.target] : [];
+  const path = typeof event.composedPath === "function" ? event.composedPath() : undefined;
+  if (path && path.length > 0) {
+    let contentEditableBlocked = false;
+    for (let i = 0; i < path.length; i++) {
+      const candidate = path[i];
+      if (!candidate || typeof candidate !== "object") continue;
 
-  let contentEditableBlocked = false;
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
+      const node = candidate as EditableNodeLike;
+      if (!contentEditableBlocked) {
+        const isContentEditable = node.isContentEditable;
+        if (isContentEditable === true) return true;
+        if (isContentEditable === false) contentEditableBlocked = true;
+      }
 
-    const node = candidate as EditableNodeLike;
-    if (matchesEditableControl(node)) return true;
-
-    if (!contentEditableBlocked) {
-      if (node.isContentEditable === true) return true;
-      if (node.isContentEditable === false) contentEditableBlocked = true;
+      if (matchesEditableControlDirect(node)) return true;
     }
+
+    return false;
   }
 
-  return false;
+  const target = event.target;
+  if (!target || typeof target !== "object") return false;
+
+  const node = target as EditableNodeLike;
+  if (node.isContentEditable === true) return true;
+  if (matchesEditableControlDirect(node)) return true;
+
+  return typeof node.closest === "function" && node.closest(EDITABLE_SELECTOR) !== null;
 }
