@@ -32,13 +32,33 @@ export function normalizeDisabledHosts(hosts: readonly string[]): string[] {
   return normalized;
 }
 
+export function createDisabledHostSet(hosts: readonly string[]): ReadonlySet<string> {
+  const set = new Set<string>();
+  for (const host of hosts) {
+    const entry = normalizeHost(host);
+    if (entry) set.add(entry);
+  }
+  return set;
+}
+
 export function isHostDisabled(
-  disabledHosts: readonly string[],
+  disabledHosts: ReadonlySet<string> | readonly string[],
   hostname: string | null | undefined,
 ): boolean {
   const target = normalizeHost(hostname);
   if (!target) return false;
-  return disabledHosts.some((entry) => normalizeHost(entry) === target);
+
+  if (!Array.isArray(disabledHosts)) {
+    return (disabledHosts as ReadonlySet<string>).has(target);
+  }
+
+  for (let i = 0; i < disabledHosts.length; i++) {
+    const entry = disabledHosts[i];
+    if (entry === target || normalizeHost(entry) === target) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function setHostDisabled(
@@ -46,13 +66,21 @@ export function setHostDisabled(
   hostname: string,
   disabled: boolean,
 ): string[] {
-  const normalized = normalizeDisabledHosts(disabledHosts);
   const target = normalizeHost(hostname);
-  if (!target) return normalized;
+  const seen = new Set<string>();
+  const normalized: string[] = [];
 
-  if (disabled) {
-    return normalized.includes(target) ? normalized : [...normalized, target];
+  for (const host of disabledHosts) {
+    const entry = normalizeHost(host);
+    if (!entry || seen.has(entry)) continue;
+    if (!disabled && entry === target) continue;
+    seen.add(entry);
+    normalized.push(entry);
   }
 
-  return normalized.filter((entry) => entry !== target);
+  if (disabled && target && !seen.has(target)) {
+    normalized.push(target);
+  }
+
+  return normalized;
 }
