@@ -7,7 +7,177 @@
     <meta name="manifest.type" content="browser_action" />
   </head>
   <body>
-    <div id="app"></div>
+    <div class="app-wrapper">
+      <header class="header">
+        <h1>
+          <img id="logo-img" alt="logo" width="32" height="32" />
+          SpeedHold
+        </h1>
+        <button id="reset-btn" type="button" class="reset-btn" title="Reset">
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+          </svg>
+        </button>
+      </header>
+
+      <main class="content">
+        <div class="speed-section">
+          <div class="speed-display">
+            <span
+              id="speed-number"
+              class="speed-number"
+              data-animated="false"
+              role="status"
+              aria-live="polite"
+              aria-label="2.0×"
+            >
+              <span class="speed-digit-window" aria-hidden="true">
+                <span id="speed-int-reel" class="speed-digit-reel" style="--digit: 2">
+                  <span>0</span><span>1</span><span>2</span><span>3</span><span>4</span
+                  ><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span>
+                </span> </span
+              ><span class="speed-decimal" aria-hidden="true">.</span
+              ><span class="speed-digit-window" aria-hidden="true">
+                <span id="speed-frac-reel" class="speed-digit-reel" style="--digit: 0">
+                  <span>0</span><span>1</span><span>2</span><span>3</span><span>4</span
+                  ><span>5</span><span>6</span><span>7</span><span>8</span><span>9</span>
+                </span> </span
+              ><span class="speed-suffix" aria-hidden="true">×</span>
+            </span>
+          </div>
+
+          <div class="slider-wrapper">
+            <button id="decrease-btn" type="button" class="adjust-btn" title="Decrease">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M5 12h14" />
+              </svg>
+            </button>
+            <div class="slider-container">
+              <input
+                id="speed-slider"
+                type="range"
+                min="1"
+                max="5"
+                step="0.1"
+                value="2"
+                class="slider"
+              />
+            </div>
+            <button id="increase-btn" type="button" class="adjust-btn" title="Increase">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M5 12h14" />
+                <path d="M12 5v14" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="presets">
+            <button type="button" class="preset-btn" data-preset="1.5">1.5x</button>
+            <button type="button" class="preset-btn active" data-preset="2">2x</button>
+            <button type="button" class="preset-btn" data-preset="3">3x</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="settings-grid">
+          <div class="setting-row">
+            <span class="label">Keybind</span>
+            <button id="keybind-btn" type="button" class="keybind" title="S" aria-label="S">
+              <kbd class="keycap">S</kbd>
+            </button>
+          </div>
+
+          <div class="setting-row">
+            <span class="label">Overlay</span>
+            <label class="switch">
+              <input id="overlay-toggle" type="checkbox" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <div id="site-row" class="setting-row site-row" hidden>
+            <div class="site-label">
+              <span class="label">Enable on site</span>
+              <span id="site-host" class="site-host"></span>
+            </div>
+            <label class="switch">
+              <input id="site-toggle" type="checkbox" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <div id="disabled-sites" class="disabled-sites" hidden>
+            <button
+              id="disabled-sites-toggle"
+              type="button"
+              class="disabled-sites-toggle"
+              aria-expanded="false"
+              aria-controls="disabled-sites-list"
+            >
+              <span class="label">
+                Disabled sites
+                <span id="disabled-sites-count" class="disabled-sites-count">(0)</span>
+              </span>
+              <svg
+                id="disabled-sites-chevron"
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                class="disabled-sites-chevron"
+                aria-hidden="true"
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+
+            <ul id="disabled-sites-list" class="disabled-sites-list" hidden></ul>
+          </div>
+        </div>
+
+        <p class="speed-step-hint">Hold + ↑/↓ or scroll to adjust speed</p>
+      </main>
+    </div>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>
