@@ -13,6 +13,7 @@ import {
   isSiteStatusQueryResponse,
   isTopFrame,
   isVideoFrameRegisterResponse,
+  observeLazyVideoFrameRegistration,
   RELAY_START_DELAY_MS,
   shouldQueryInitialSiteStatus,
   shouldReportInitialSiteStatus,
@@ -299,36 +300,17 @@ export default defineContentScript({
         querySiteStatus();
       }
 
-      if (document.getElementsByTagName("video").length > 0) {
-        void registerVideoFrame();
-      } else {
-        const mediaObserver = new AbortController();
-        const onMediaActivity = (event: Event) => {
-          if (videoFrameRegisterPromise) {
-            mediaObserver.abort();
-            return;
-          }
-          const target = event.target;
-          if (
-            (typeof HTMLVideoElement !== "undefined" && target instanceof HTMLVideoElement) ||
-            document.getElementsByTagName("video").length > 0
-          ) {
-            mediaObserver.abort();
-            void registerVideoFrame();
-          }
-        };
-        ctx.addEventListener(document, "loadedmetadata", onMediaActivity, {
-          capture: true,
-          passive: true,
-          signal: mediaObserver.signal,
-        });
-        ctx.addEventListener(document, "play", onMediaActivity, {
-          capture: true,
-          passive: true,
-          signal: mediaObserver.signal,
-        });
-        ctx.onInvalidated(() => mediaObserver.abort());
-      }
+      const stopMediaObserver = observeLazyVideoFrameRegistration({
+        target: document,
+        hasVideoElement: () => document.getElementsByTagName("video").length > 0,
+        isVideoEventTarget: (event) =>
+          typeof HTMLVideoElement !== "undefined" && event.target instanceof HTMLVideoElement,
+        isAlreadyRegistered: () => videoFrameRegisterPromise !== undefined,
+        onVideoDetected: () => {
+          void registerVideoFrame();
+        },
+      });
+      ctx.onInvalidated(stopMediaObserver);
     }
 
     ctx.onInvalidated(

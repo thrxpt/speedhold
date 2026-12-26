@@ -25,6 +25,7 @@ import {
   isSiteStatusQueryResponse,
   isTopFrame,
   isVideoFrameRegisterResponse,
+  observeLazyVideoFrameRegistration,
   shouldQueryInitialSiteStatus,
   shouldReportInitialSiteStatus,
   type SiteStatus,
@@ -1305,6 +1306,141 @@ describe("quick-tap cancellation and coalesced clamped wheel stepping", () => {
     assert.deepEqual(sent, [
       { type: "gesture-relay-stop", targetFrameId: 9, gestureId: "g-wheel" },
     ]);
+  });
+});
+
+describe("lazy video-frame media observer cleanup", () => {
+  test("removes both loadedmetadata and play capture listeners via AbortSignal once a video is detected", () => {
+    const target = new EventTarget();
+    const attached: Array<{
+      type: string;
+      options: AddEventListenerOptions | undefined;
+      listener: (event: Event) => void;
+    }> = [];
+    let listenerInvocations = 0;
+    const origAdd = target.addEventListener.bind(target);
+    const instrumentedTarget = {
+      addEventListener(
+        type: string,
+        listener: (event: Event) => void,
+        options?: AddEventListenerOptions,
+      ) {
+        const wrapped = (event: Event) => {
+          listenerInvocations += 1;
+          listener(event);
+        };
+        attached.push({ type, options, listener: wrapped });
+        origAdd(type, wrapped, options);
+      },
+    };
+
+    let hasVideo = false;
+    let detections = 0;
+    observeLazyVideoFrameRegistration({
+      target: instrumentedTarget,
+      hasVideoElement: () => hasVideo,
+      isVideoEventTarget: () => false,
+      isAlreadyRegistered: () => false,
+      onVideoDetected: () => {
+        detections += 1;
+      },
+    });
+
+    assert.equal(attached.length, 2);
+    assert.deepEqual(
+      attached.map((entry) => entry.type),
+      ["loadedmetadata", "play"],
+    );
+    for (const entry of attached) {
+      assert.equal(entry.options?.capture, true);
+      assert.equal(entry.options?.passive, true);
+      assert.ok(entry.options?.signal instanceof AbortSignal);
+      assert.equal(entry.options.signal.aborted, false);
+    }
+
+    // Non-video media event leaves both listeners active without registering
+    target.dispatchEvent(new Event("play"));
+    assert.equal(listenerInvocations, 1);
+    assert.equal(detections, 0);
+    assert.equal(attached[0].options?.signal?.aborted, false);
+
+    // Video detected on loadedmetadata -> triggers registration once and aborts BOTH listeners
+    hasVideo = true;
+    target.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(listenerInvocations, 2);
+    assert.equal(detections, 1);
+    assert.equal(attached[0].options?.signal?.aborted, true);
+    assert.equal(attached[1].options?.signal?.aborted, true);
+
+    // Subsequent events on either type must NOT fire because native AbortSignal removed both listeners
+    target.dispatchEvent(new Event("loadedmetadata"));
+    target.dispatchEvent(new Event("play"));
+    assert.equal(listenerInvocations, 2);
+    assert.equal(detections, 1);
+  });
+
+  test("removes both capture listeners on context invalidation cleanup without registering", () => {
+    const target = new EventTarget();
+    let listenerInvocations = 0;
+    let signal: AbortSignal | undefined;
+    const origAdd = target.addEventListener.bind(target);
+    const instrumentedTarget = {
+      addEventListener(
+        type: string,
+        listener: (event: Event) => void,
+        options?: AddEventListenerOptions,
+      ) {
+        signal = options?.signal;
+        origAdd(
+          type,
+          (event) => {
+            listenerInvocations += 1;
+            listener(event);
+          },
+          options,
+        );
+      },
+    };
+
+    let detections = 0;
+    const stop = observeLazyVideoFrameRegistration({
+      target: instrumentedTarget,
+      hasVideoElement: () => false,
+      isVideoEventTarget: () => true,
+      isAlreadyRegistered: () => false,
+      onVideoDetected: () => {
+        detections += 1;
+      },
+    });
+
+    stop();
+    assert.equal(signal?.aborted, true);
+
+    target.dispatchEvent(new Event("loadedmetadata"));
+    target.dispatchEvent(new Event("play"));
+    assert.equal(listenerInvocations, 0);
+    assert.equal(detections, 0);
+  });
+
+  test("registers immediately without attaching listeners when a video element already exists", () => {
+    let addedListeners = 0;
+    let detections = 0;
+    observeLazyVideoFrameRegistration({
+      target: {
+        addEventListener() {
+          addedListeners += 1;
+        },
+      },
+      hasVideoElement: () => true,
+      isVideoEventTarget: () => false,
+      isAlreadyRegistered: () => false,
+      onVideoDetected: () => {
+        detections += 1;
+      },
+    });
+
+    assert.equal(detections, 1);
+    assert.equal(addedListeners, 0);
   });
 });
 

@@ -406,6 +406,54 @@ export function shouldQueryInitialSiteStatus(
   return !topFrame && sameOriginTopHostname === null && disabledHosts.length > 0;
 }
 
+export interface LazyVideoObserverTarget {
+  addEventListener(
+    type: string,
+    listener: (event: Event) => void,
+    options?: AddEventListenerOptions,
+  ): void;
+}
+
+export interface LazyVideoObserverDeps {
+  readonly target: LazyVideoObserverTarget;
+  readonly hasVideoElement: () => boolean;
+  readonly isVideoEventTarget: (event: Event) => boolean;
+  readonly isAlreadyRegistered: () => boolean;
+  readonly onVideoDetected: () => void;
+}
+
+export function observeLazyVideoFrameRegistration(deps: LazyVideoObserverDeps): () => void {
+  if (deps.hasVideoElement()) {
+    deps.onVideoDetected();
+    return () => {};
+  }
+
+  const controller = new AbortController();
+  const onMediaActivity = (event: Event) => {
+    if (deps.isAlreadyRegistered()) {
+      controller.abort();
+      return;
+    }
+    if (deps.isVideoEventTarget(event) || deps.hasVideoElement()) {
+      controller.abort();
+      deps.onVideoDetected();
+    }
+  };
+
+  deps.target.addEventListener("loadedmetadata", onMediaActivity, {
+    capture: true,
+    passive: true,
+    signal: controller.signal,
+  });
+  deps.target.addEventListener("play", onMediaActivity, {
+    capture: true,
+    passive: true,
+    signal: controller.signal,
+  });
+
+  return () => controller.abort();
+}
+
 function invokeBadgeMethod(call: () => Promise<void> | void): Promise<void> {
   try {
     return Promise.resolve(call()).catch(() => {});
