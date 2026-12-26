@@ -12,6 +12,7 @@ import {
   isTopFrame,
   TOP_FRAME_ID,
 } from "@/utils/frame-relay";
+import { createGestureListenerManager } from "@/utils/gesture-listeners";
 import { computeIndicatorPosition, type IndicatorPosition } from "@/utils/indicator-position";
 import {
   isKeybindKey,
@@ -272,6 +273,7 @@ export default defineContentScript({
       frameMessages.clearRemoteGesture();
       gestureSpeed.value = null;
       override.stop();
+      syncGestureListeners();
     };
     const stopLocalAndOutgoingGesture = () => {
       const hadLocal = localHeldKeybind !== undefined;
@@ -282,6 +284,7 @@ export default defineContentScript({
         override.stop();
       }
       outgoingRelay.stop();
+      syncGestureListeners();
     };
     function stopGesture() {
       localHeldKeybind = undefined;
@@ -290,7 +293,126 @@ export default defineContentScript({
       wheelStepper.reset();
       override.stop();
       outgoingRelay.stop();
+      syncGestureListeners();
     }
+
+    const gestureListeners = createGestureListenerManager({
+      handlers: {
+        onKeyDown(event) {
+          if (siteStatus.isDisabled()) return;
+
+          if (localHeldKeybind !== undefined) {
+            if (isKeybindKey(event, localHeldKeybind)) {
+              consumeShortcut(event);
+              return;
+            }
+
+            const direction = getKeyStepDirection(event.code);
+            if (direction !== 0) {
+              gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+              override.sync();
+              consumeShortcut(event);
+            }
+            return;
+          }
+
+          const relayedKeybind = outgoingRelay.getHeldKeybind();
+          if (relayedKeybind !== undefined) {
+            if (outgoingRelay.isActive()) {
+              if (isKeybindKey(event, relayedKeybind)) {
+                consumeShortcut(event);
+                return;
+              }
+
+              const direction = getKeyStepDirection(event.code);
+              if (direction !== 0) {
+                outgoingRelay.step(direction);
+                consumeShortcut(event);
+              }
+            }
+            return;
+          }
+
+          if (
+            !activeKeybind ||
+            event.repeat ||
+            event.isComposing ||
+            !matchesKeybind(event, activeKeybind)
+          )
+            return;
+
+          if (isEditableTarget(event)) return;
+
+          stopRemoteGesture();
+          if (override.start()) {
+            localHeldKeybind = activeKeybind;
+            syncGestureListeners();
+            consumeShortcut(event);
+            return;
+          }
+
+          if (canRelayToOtherFrames(topFrame, window.frames.length)) {
+            const relayStart = outgoingRelay.start(activeKeybind);
+            syncGestureListeners();
+            void relayStart.finally(syncGestureListeners);
+          }
+        },
+        onWheel(event) {
+          if (siteStatus.isDisabled()) return;
+
+          if (localHeldKeybind !== undefined) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+
+            const direction = wheelStepper.consume(event);
+            if (direction !== 0) {
+              gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
+              override.sync();
+            }
+            return;
+          }
+
+          if (outgoingRelay.isActive()) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+
+            const direction = wheelStepper.consume(event);
+            if (direction !== 0) {
+              outgoingRelay.step(direction);
+            }
+          }
+        },
+        onKeyUp(event) {
+          if (localHeldKeybind && isKeybindRelease(event, localHeldKeybind)) {
+            consumeShortcut(event);
+            stopLocalAndOutgoingGesture();
+            return;
+          }
+
+          const relayedKeybind = outgoingRelay.getHeldKeybind();
+          if (relayedKeybind && isKeybindRelease(event, relayedKeybind)) {
+            if (outgoingRelay.isActive()) consumeShortcut(event);
+            stopLocalAndOutgoingGesture();
+          }
+        },
+        onBlur: stopLocalAndOutgoingGesture,
+        onPageHide: stopGesture,
+        onVisibilityChange() {
+          if (document.hidden) stopGesture();
+        },
+      },
+    });
+
+    function syncGestureListeners() {
+      gestureListeners.sync({
+        enabled: !siteStatus.isDisabled(),
+        localOrOutgoingActive:
+          localHeldKeybind !== undefined || outgoingRelay.getHeldKeybind() !== undefined,
+        remoteActive: frameMessages.hasActiveRemoteGesture(),
+      });
+    }
+
+    syncGestureListeners();
 
     const onRuntimeMessage = (
       message: unknown,
@@ -298,6 +420,7 @@ export default defineContentScript({
       sendResponse: (response?: unknown) => void,
     ) => {
       const result = frameMessages.handleMessage(message);
+      syncGestureListeners();
       if (result.handled) sendResponse(result.response);
     };
     browser.runtime.onMessage.addListener(onRuntimeMessage);
@@ -307,6 +430,7 @@ export default defineContentScript({
       } catch {}
       detachIndicatorGeometryObservers();
       stopGesture();
+      gestureListeners.dispose();
     });
 
     if (topFrame) {
@@ -318,6 +442,8 @@ export default defineContentScript({
         if (response.siteStatus !== null) {
           if (siteStatus.applyTopSiteStatus(response.siteStatus, { onlyIfUnsynced: true })) {
             stopGesture();
+          } else {
+            syncGestureListeners();
           }
         }
       });
@@ -334,123 +460,9 @@ export default defineContentScript({
       disabledHostsStorage.watch((hosts) => {
         const disabled = siteStatus.applyDisabledHosts(hosts);
         if (disabled) stopGesture();
+        else syncGestureListeners();
         if (topFrame) reportSiteStatus();
       }),
     );
-
-    ctx.addEventListener(
-      window,
-      "keydown",
-      (event) => {
-        if (siteStatus.isDisabled()) return;
-
-        if (localHeldKeybind !== undefined) {
-          if (isKeybindKey(event, localHeldKeybind)) {
-            consumeShortcut(event);
-            return;
-          }
-
-          const direction = getKeyStepDirection(event.code);
-          if (direction !== 0) {
-            gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
-            override.sync();
-            consumeShortcut(event);
-          }
-          return;
-        }
-
-        const relayedKeybind = outgoingRelay.getHeldKeybind();
-        if (relayedKeybind !== undefined) {
-          if (outgoingRelay.isActive()) {
-            if (isKeybindKey(event, relayedKeybind)) {
-              consumeShortcut(event);
-              return;
-            }
-
-            const direction = getKeyStepDirection(event.code);
-            if (direction !== 0) {
-              outgoingRelay.step(direction);
-              consumeShortcut(event);
-            }
-          }
-          return;
-        }
-
-        if (
-          !activeKeybind ||
-          event.repeat ||
-          event.isComposing ||
-          !matchesKeybind(event, activeKeybind)
-        )
-          return;
-
-        if (isEditableTarget(event)) return;
-
-        stopRemoteGesture();
-        if (override.start()) {
-          localHeldKeybind = activeKeybind;
-          consumeShortcut(event);
-          return;
-        }
-
-        if (canRelayToOtherFrames(topFrame, window.frames.length)) {
-          void outgoingRelay.start(activeKeybind);
-        }
-      },
-      { capture: true },
-    );
-    ctx.addEventListener(
-      window,
-      "wheel",
-      (event) => {
-        if (siteStatus.isDisabled()) return;
-
-        if (localHeldKeybind !== undefined) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-
-          const direction = wheelStepper.consume(event);
-          if (direction !== 0) {
-            gestureSpeed.value = stepSpeed(getEffectiveSpeed(), direction);
-            override.sync();
-          }
-          return;
-        }
-
-        if (outgoingRelay.isActive()) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-
-          const direction = wheelStepper.consume(event);
-          if (direction !== 0) {
-            outgoingRelay.step(direction);
-          }
-        }
-      },
-      { capture: true, passive: false },
-    );
-    ctx.addEventListener(
-      window,
-      "keyup",
-      (event) => {
-        if (localHeldKeybind && isKeybindRelease(event, localHeldKeybind)) {
-          consumeShortcut(event);
-          stopLocalAndOutgoingGesture();
-          return;
-        }
-
-        const relayedKeybind = outgoingRelay.getHeldKeybind();
-        if (relayedKeybind && isKeybindRelease(event, relayedKeybind)) {
-          if (outgoingRelay.isActive()) consumeShortcut(event);
-          stopLocalAndOutgoingGesture();
-        }
-      },
-      { capture: true },
-    );
-    ctx.addEventListener(window, "blur", stopLocalAndOutgoingGesture);
-    ctx.addEventListener(window, "pagehide", stopGesture);
-    ctx.addEventListener(document, "visibilitychange", () => {
-      if (document.hidden) stopGesture();
-    });
   },
 });
