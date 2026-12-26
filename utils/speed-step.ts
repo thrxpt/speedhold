@@ -30,8 +30,9 @@ export function getKeyStepDirection(code: string): SpeedStepDirection | 0 {
   return KEY_STEP_DIRECTIONS.get(code) ?? 0;
 }
 
-export function stepSpeed(current: number, direction: SpeedStepDirection): number {
-  const stepped = Math.round((current + direction * LIVE_SPEED_STEP) * 10) / 10;
+export function stepSpeed(current: number, direction: SpeedStepDirection, steps = 1): number {
+  const count = Number.isInteger(steps) && steps > 0 ? steps : 1;
+  const stepped = Math.round((current + direction * LIVE_SPEED_STEP * count) * 10) / 10;
   return Math.min(MAX_SPEED, Math.max(MIN_SPEED, stepped));
 }
 

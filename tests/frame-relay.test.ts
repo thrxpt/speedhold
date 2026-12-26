@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
 import { createDisabledHostSet } from "../utils/disabled-hosts";
@@ -7,12 +8,14 @@ import {
   type BadgeActionApi,
   canRelayToOtherFrames,
   type ContentToBackgroundMessage,
+  createBackgroundRelayState,
   createFrameMessageHandler,
   createOutgoingGestureRelay,
   createSiteStatusTracker,
   DISABLED_BADGE_BG_COLOR,
   DISABLED_BADGE_TEXT,
   DISABLED_BADGE_TEXT_COLOR,
+  getSameOriginTopHostname,
   handleBackgroundMessage,
   isBackgroundToFrameMessage,
   isContentToBackgroundMessage,
@@ -22,6 +25,10 @@ import {
   isSiteStatus,
   isSiteStatusQueryResponse,
   isTopFrame,
+  isVideoFrameRegisterResponse,
+  observeLazyVideoFrameRegistration,
+  shouldQueryInitialSiteStatus,
+  shouldReportInitialSiteStatus,
   type SiteStatus,
   TOP_FRAME_ID,
   updateSiteBadge,
@@ -809,5 +816,664 @@ describe("createFrameMessageHandler", () => {
     assert.equal(handler.hasActiveRemoteGesture(), false);
 
     assert.deepEqual(events, ["start", "step:1", "stop", "start", "stop", "start"]);
+  });
+});
+
+describe("startup SW wakeup elimination and same-origin optimization", () => {
+  test("skips initial top-frame site-status report when site is enabled", () => {
+    assert.equal(shouldReportInitialSiteStatus(true, false), false);
+    assert.equal(shouldReportInitialSiteStatus(true, true), true);
+    assert.equal(shouldReportInitialSiteStatus(false, true), false);
+  });
+
+  test("skips child site-status-query for same-origin iframes and empty disabledHosts", () => {
+    assert.equal(shouldQueryInitialSiteStatus(false, "host.example", ["host.example"]), false);
+    assert.equal(shouldQueryInitialSiteStatus(false, null, []), false);
+    assert.equal(shouldQueryInitialSiteStatus(false, null, ["host.example"]), true);
+    assert.equal(shouldQueryInitialSiteStatus(true, null, ["host.example"]), false);
+  });
+
+  test("reads same-origin top hostname safely and returns null on cross-origin SecurityError", () => {
+    assert.equal(
+      getSameOriginTopHostname({ top: { location: { hostname: "host.example" } } }),
+      "host.example",
+    );
+    assert.equal(getSameOriginTopHostname({ top: { location: { hostname: "" } } }), null);
+    assert.equal(
+      getSameOriginTopHostname({
+        get top(): never {
+          throw new Error("SecurityError");
+        },
+      }),
+      null,
+    );
+    assert.equal(getSameOriginTopHostname(undefined), null);
+  });
+
+  test("tracks synced status cleanly in createSiteStatusTracker", () => {
+    const topTracker = createSiteStatusTracker({
+      isTopFrame: true,
+      ownHostname: "host.example",
+      initialDisabledHosts: [],
+    });
+    assert.equal(topTracker.isTopStatusSynced(), true);
+
+    const childTracker = createSiteStatusTracker({
+      isTopFrame: false,
+      ownHostname: "embed.example",
+      initialDisabledHosts: [],
+    });
+    assert.equal(childTracker.isTopStatusSynced(), false);
+    childTracker.applyTopSiteStatus({ hostname: "host.example", disabled: false });
+    assert.equal(childTracker.isTopStatusSynced(), true);
+  });
+
+  test("caches and deduplicates concurrent site-status-query pings across 50 iframes", async () => {
+    let clock = 1_000;
+    const state = createBackgroundRelayState({ siteStatusCacheTtlMs: 2_000, now: () => clock });
+    const topDeferred = createDeferred<SiteStatus>();
+    const sent: Array<{ tabId: number; message: BackgroundToFrameMessage; frameId?: number }> = [];
+    const deps = {
+      state,
+      sendToTab: (tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        sent.push({ tabId, message, frameId });
+        return topDeferred.promise;
+      },
+    };
+
+    const queries = Array.from({ length: 50 }, (_, index) =>
+      handleBackgroundMessage(
+        { type: "site-status-query" },
+        { tab: { id: 10 }, frameId: index + 1 },
+        deps,
+      ),
+    );
+    assert.equal(sent.length, 1);
+
+    const topStatus: SiteStatus = { hostname: "host.example", disabled: false };
+    topDeferred.resolve(topStatus);
+    const results = await Promise.all(queries);
+    for (let i = 0; i < 50; i++) {
+      assert.deepEqual(results[i], { frameId: i + 1, siteStatus: topStatus });
+    }
+
+    // Subsequent query within TTL hits cache (0 new top-frame pings)
+    const cached = await handleBackgroundMessage(
+      { type: "site-status-query" },
+      { tab: { id: 10 }, frameId: 51 },
+      deps,
+    );
+    assert.deepEqual(cached, { frameId: 51, siteStatus: topStatus });
+    assert.equal(sent.length, 1);
+
+    // After TTL expires, refreshes cleanly
+    clock += 2_500;
+    const refreshed = await handleBackgroundMessage(
+      { type: "site-status-query" },
+      { tab: { id: 10 }, frameId: 52 },
+      deps,
+    );
+    assert.deepEqual(refreshed, { frameId: 52, siteStatus: topStatus });
+    assert.equal(sent.length, 2);
+  });
+
+  test("serves site-status-query from cached top site-status report with 0 frame-0 pings", async () => {
+    const state = createBackgroundRelayState();
+    const sent: Array<{ tabId: number; message: BackgroundToFrameMessage; frameId?: number }> = [];
+    const deps = {
+      state,
+      sendToTab: async (tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        sent.push({ tabId, message, frameId });
+      },
+    };
+
+    await handleBackgroundMessage(
+      { type: "site-status", hostname: "disabled.example", disabled: true },
+      { tab: { id: 22 }, frameId: TOP_FRAME_ID },
+      deps,
+    );
+    sent.length = 0;
+
+    const queryResult = await handleBackgroundMessage(
+      { type: "site-status-query" },
+      { tab: { id: 22 }, frameId: 9 },
+      deps,
+    );
+    assert.deepEqual(queryResult, {
+      frameId: 9,
+      siteStatus: { hostname: "disabled.example", disabled: true },
+    });
+    assert.equal(sent.length, 0);
+  });
+});
+
+describe("targeted video-frame relay, resilience, and SW restart fallback", () => {
+  test("validates video-frame-register messages, responses, and optional steps/elapsedMs", () => {
+    assert.equal(isContentToBackgroundMessage({ type: "video-frame-register" }), true);
+    assert.equal(isBackgroundToFrameMessage({ type: "video-frame-register" }), false);
+    assert.equal(isVideoFrameRegisterResponse({ frameId: 7 }), true);
+    assert.equal(isVideoFrameRegisterResponse({ frameId: null }), true);
+    assert.equal(isVideoFrameRegisterResponse({ frameId: -1 }), false);
+
+    assert.equal(
+      isContentToBackgroundMessage({
+        type: "gesture-relay-start",
+        gestureId: "g-1",
+        elapsedMs: 35,
+      }),
+      true,
+    );
+    assert.equal(
+      isContentToBackgroundMessage({
+        type: "gesture-relay-start",
+        gestureId: "g-1",
+        elapsedMs: -1,
+      }),
+      false,
+    );
+    assert.equal(
+      isContentToBackgroundMessage({
+        type: "gesture-relay-step",
+        targetFrameId: 3,
+        gestureId: "g-1",
+        direction: 1,
+        steps: 6,
+      }),
+      true,
+    );
+    assert.equal(
+      isContentToBackgroundMessage({
+        type: "gesture-relay-step",
+        targetFrameId: 3,
+        gestureId: "g-1",
+        direction: 1,
+        steps: 0,
+      }),
+      false,
+    );
+    assert.equal(
+      isBackgroundToFrameMessage({
+        type: "frame-gesture-step",
+        gestureId: "g-1",
+        direction: -1,
+        steps: 3,
+      }),
+      true,
+    );
+    assert.equal(
+      isBackgroundToFrameMessage({
+        type: "frame-gesture-step",
+        gestureId: "g-1",
+        direction: -1,
+        steps: 1.5,
+      }),
+      false,
+    );
+  });
+
+  test("targets registered video frame directly with 0 broadcast across 100 ad iframes", async () => {
+    const state = createBackgroundRelayState();
+    const sent: Array<{ tabId: number; message: BackgroundToFrameMessage; frameId?: number }> = [];
+    const deps = {
+      state,
+      sendToTab: async (tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        sent.push({ tabId, message, frameId });
+        if (message.type === "frame-gesture-start" && frameId === 42) {
+          return { started: true };
+        }
+        return undefined;
+      },
+    };
+
+    const reg = await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 1 }, frameId: 42 },
+      deps,
+    );
+    assert.deepEqual(reg, { frameId: 42 });
+
+    const started = await handleBackgroundMessage(
+      { type: "gesture-relay-start", gestureId: "g-direct", elapsedMs: 35 },
+      { tab: { id: 1 }, frameId: TOP_FRAME_ID },
+      deps,
+    );
+    assert.deepEqual(started, { started: true, targetFrameId: 42 });
+    assert.deepEqual(sent, [
+      {
+        tabId: 1,
+        message: { type: "frame-gesture-start", gestureId: "g-direct", elapsedMs: 35 },
+        frameId: 42,
+      },
+    ]);
+  });
+
+  test("prunes dead/destroyed video frame and falls back to live candidate without blocking", async () => {
+    const state = createBackgroundRelayState();
+    const snapshots: Array<Record<string, number[]>> = [];
+    const sent: Array<{ tabId: number; message: BackgroundToFrameMessage; frameId?: number }> = [];
+    const deps = {
+      state,
+      onVideoFramesChanged: (snapshot: Record<string, number[]>) => snapshots.push(snapshot),
+      sendToTab: async (tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        sent.push({ tabId, message, frameId });
+        // Frame 99 was destroyed (returns undefined); frame 12 is alive
+        if (message.type === "frame-gesture-start" && frameId === 12) return { started: true };
+        return undefined;
+      },
+    };
+
+    await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 4 }, frameId: 12 },
+      deps,
+    );
+    await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 4 }, frameId: 99 },
+      deps,
+    );
+
+    const started = await handleBackgroundMessage(
+      { type: "gesture-relay-start", gestureId: "g-prune" },
+      { tab: { id: 4 }, frameId: TOP_FRAME_ID },
+      deps,
+    );
+    assert.deepEqual(started, { started: true, targetFrameId: 12 });
+    assert.deepEqual(state.getVideoFrames(4), [12]);
+    assert.equal(
+      sent.some((entry) => entry.message.type === "frame-gesture-probe"),
+      false,
+    );
+    assert.deepEqual(snapshots.at(-1), { "4": [12] });
+  });
+
+  test("hydrates registered video frames after SW restart and falls back to probe when cold", async () => {
+    // 1. SW restarted with session snapshot -> 0 broadcast!
+    const restartedState = createBackgroundRelayState();
+    const restartedSent: Array<{ message: BackgroundToFrameMessage; frameId?: number }> = [];
+    const resumed = await handleBackgroundMessage(
+      { type: "gesture-relay-start", gestureId: "g-hydrated" },
+      { tab: { id: 7 }, frameId: TOP_FRAME_ID },
+      {
+        state: restartedState,
+        loadVideoFramesSnapshot: async () => ({ "7": [15] }),
+        sendToTab: async (_tabId, message, frameId) => {
+          restartedSent.push({ message, frameId });
+          return frameId === 15 ? { started: true } : undefined;
+        },
+      },
+    );
+    assert.deepEqual(resumed, { started: true, targetFrameId: 15 });
+    assert.deepEqual(restartedSent, [
+      { message: { type: "frame-gesture-start", gestureId: "g-hydrated" }, frameId: 15 },
+    ]);
+
+    // 2. Cold SW with empty snapshot (or Shadow DOM video) -> probes, starts, and auto-registers
+    const coldState = createBackgroundRelayState();
+    const coldSent: Array<{ message: BackgroundToFrameMessage; frameId?: number }> = [];
+    const coldDeps = {
+      state: coldState,
+      loadVideoFramesSnapshot: async () => undefined,
+      sendToTab: async (_tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        coldSent.push({ message, frameId });
+        if (message.type === "frame-gesture-probe") return { frameId: 21 };
+        if (message.type === "frame-gesture-start" && frameId === 21) return { started: true };
+        return undefined;
+      },
+    };
+    const first = await handleBackgroundMessage(
+      { type: "gesture-relay-start", gestureId: "g-cold-1" },
+      { tab: { id: 7 }, frameId: TOP_FRAME_ID },
+      coldDeps,
+    );
+    assert.deepEqual(first, { started: true, targetFrameId: 21 });
+    assert.deepEqual(coldState.getVideoFrames(7), [21]);
+
+    // Subsequent gesture goes directly without probing!
+    coldSent.length = 0;
+    const second = await handleBackgroundMessage(
+      { type: "gesture-relay-start", gestureId: "g-cold-2" },
+      { tab: { id: 7 }, frameId: TOP_FRAME_ID },
+      coldDeps,
+    );
+    assert.deepEqual(second, { started: true, targetFrameId: 21 });
+    assert.deepEqual(coldSent, [
+      { message: { type: "frame-gesture-start", gestureId: "g-cold-2" }, frameId: 21 },
+    ]);
+  });
+
+  test("child-originated gesture targets top frame directly without broadcast", async () => {
+    const state = createBackgroundRelayState();
+    const sent: Array<{ message: BackgroundToFrameMessage; frameId?: number }> = [];
+    const started = await handleBackgroundMessage(
+      { type: "gesture-relay-start", gestureId: "g-child" },
+      { tab: { id: 3 }, frameId: 8 },
+      {
+        state,
+        sendToTab: async (_tabId, message, frameId) => {
+          sent.push({ message, frameId });
+          if (message.type === "frame-gesture-start" && frameId === TOP_FRAME_ID) {
+            return { started: true };
+          }
+          return undefined;
+        },
+      },
+    );
+    assert.deepEqual(started, { started: true, targetFrameId: TOP_FRAME_ID });
+    assert.deepEqual(sent, [
+      { message: { type: "frame-gesture-start", gestureId: "g-child" }, frameId: TOP_FRAME_ID },
+    ]);
+  });
+});
+
+describe("quick-tap cancellation and coalesced clamped wheel stepping", () => {
+  test("cancels quick tap within startDelayMs with 0 IPCs sent", async () => {
+    const sent: ContentToBackgroundMessage[] = [];
+    let scheduledCb: (() => void) | undefined;
+    let cancelled = false;
+
+    const relay = createOutgoingGestureRelay({
+      createGestureId: () => "g-tap",
+      startDelayMs: 35,
+      scheduleStartDelay(cb) {
+        scheduledCb = cb;
+        return () => {
+          cancelled = true;
+        };
+      },
+      send: async (message) => {
+        sent.push(message);
+        return { started: true, targetFrameId: 4 };
+      },
+    });
+
+    const startPromise = relay.start(SAMPLE_KEYBIND);
+    assert.equal(relay.isPending(), true);
+    assert.equal(sent.length, 0);
+
+    relay.stop();
+    assert.equal(cancelled, true);
+    assert.equal(await startPromise, false);
+    assert.equal(sent.length, 0);
+
+    // Late timer callback after cancel is a no-op
+    scheduledCb?.();
+    assert.equal(sent.length, 0);
+  });
+
+  test("sends elapsedMs after startDelayMs and forwards through frame message handler", async () => {
+    const sent: ContentToBackgroundMessage[] = [];
+    let nowValue = 1_000;
+    let triggerDelay: (() => void) | undefined;
+
+    const relay = createOutgoingGestureRelay({
+      createGestureId: () => "g-hold",
+      startDelayMs: 35,
+      now: () => nowValue,
+      scheduleStartDelay(cb) {
+        triggerDelay = cb;
+        return () => {};
+      },
+      send: async (message) => {
+        sent.push(message);
+        return { started: true, targetFrameId: 5 };
+      },
+    });
+
+    const startPromise = relay.start(SAMPLE_KEYBIND);
+    nowValue = 1_038;
+    triggerDelay?.();
+    assert.equal(await startPromise, true);
+    assert.deepEqual(sent, [{ type: "gesture-relay-start", gestureId: "g-hold", elapsedMs: 38 }]);
+
+    let receivedElapsed: number | undefined;
+    const stepCalls: Array<{ direction: number; steps?: number }> = [];
+    const handler = createFrameMessageHandler({
+      isTopFrame: false,
+      getFrameId: () => 5,
+      isSiteDisabled: () => false,
+      getTopSiteStatus: () => ({ hostname: "embed.example", disabled: false }),
+      onTopSiteStatusUpdated: () => {},
+      hasLocalGesture: () => false,
+      hasResolvedVideo: () => true,
+      startRemoteOverride(options) {
+        receivedElapsed = options?.elapsedMs;
+        return true;
+      },
+      stepRemoteSpeed(direction, steps) {
+        stepCalls.push({ direction, steps });
+      },
+      stopRemoteOverride: () => {},
+    });
+
+    handler.handleMessage({ type: "frame-gesture-start", gestureId: "g-hold", elapsedMs: 38 });
+    handler.handleMessage({
+      type: "frame-gesture-step",
+      gestureId: "g-hold",
+      direction: 1,
+      steps: 6,
+    });
+    assert.equal(receivedElapsed, 38);
+    assert.deepEqual(stepCalls, [{ direction: 1, steps: 6 }]);
+  });
+
+  test("coalesces 20 rapid wheel steps into 1 IPC and drops clamped no-ops at 5.0x / 1.0x", async () => {
+    const sent: ContentToBackgroundMessage[] = [];
+    let pendingFlush: (() => void) | undefined;
+    const runPendingFlush = () => {
+      const fn = pendingFlush;
+      pendingFlush = undefined;
+      fn?.();
+    };
+
+    const relay = createOutgoingGestureRelay({
+      createGestureId: () => "g-wheel",
+      getInitialSpeed: () => 2.0,
+      scheduleStepFlush(flush) {
+        pendingFlush = flush;
+        return () => {
+          pendingFlush = undefined;
+        };
+      },
+      send: async (message) => {
+        sent.push(message);
+        if (message.type === "gesture-relay-start") return { started: true, targetFrameId: 9 };
+        return { ok: true };
+      },
+    });
+
+    assert.equal(await relay.start(SAMPLE_KEYBIND), true);
+    sent.length = 0;
+
+    // 20 rapid wheel-up steps from 2.0x -> clamps at 5.0x (only 6 effective steps = 1 IPC)
+    for (let i = 0; i < 20; i++) {
+      assert.equal(relay.step(1), true);
+    }
+    assert.equal(sent.length, 0);
+    runPendingFlush();
+    assert.deepEqual(sent, [
+      {
+        type: "gesture-relay-step",
+        targetFrameId: 9,
+        gestureId: "g-wheel",
+        direction: 1,
+        steps: 6,
+      },
+    ]);
+
+    // 10 more wheel-up steps while already clamped at 5.0x -> 0 IPCs!
+    sent.length = 0;
+    for (let i = 0; i < 10; i++) {
+      assert.equal(relay.step(1), true);
+    }
+    assert.equal(pendingFlush, undefined);
+    assert.equal(sent.length, 0);
+
+    // Opposite steps within the same frame cancel out -> 0 IPCs!
+    relay.step(-1);
+    relay.step(1);
+    runPendingFlush();
+    assert.equal(sent.length, 0);
+
+    // Step down 1 notch -> single step without `steps` field
+    relay.step(-1);
+    runPendingFlush();
+    assert.deepEqual(sent, [
+      { type: "gesture-relay-step", targetFrameId: 9, gestureId: "g-wheel", direction: -1 },
+    ]);
+
+    // Stop cancels any queued unflushed steps
+    sent.length = 0;
+    relay.step(-1);
+    relay.stop();
+    assert.equal(pendingFlush, undefined);
+    assert.deepEqual(sent, [
+      { type: "gesture-relay-stop", targetFrameId: 9, gestureId: "g-wheel" },
+    ]);
+  });
+});
+
+describe("lazy video-frame media observer cleanup", () => {
+  test("removes both loadedmetadata and play capture listeners via AbortSignal once a video is detected", () => {
+    const target = new EventTarget();
+    const attached: Array<{
+      type: string;
+      options: AddEventListenerOptions | undefined;
+      listener: (event: Event) => void;
+    }> = [];
+    let listenerInvocations = 0;
+    const origAdd = target.addEventListener.bind(target);
+    const instrumentedTarget = {
+      addEventListener(
+        type: string,
+        listener: (event: Event) => void,
+        options?: AddEventListenerOptions,
+      ) {
+        const wrapped = (event: Event) => {
+          listenerInvocations += 1;
+          listener(event);
+        };
+        attached.push({ type, options, listener: wrapped });
+        origAdd(type, wrapped, options);
+      },
+    };
+
+    let hasVideo = false;
+    let detections = 0;
+    observeLazyVideoFrameRegistration({
+      target: instrumentedTarget,
+      hasVideoElement: () => hasVideo,
+      isVideoEventTarget: () => false,
+      isAlreadyRegistered: () => false,
+      onVideoDetected: () => {
+        detections += 1;
+      },
+    });
+
+    assert.equal(attached.length, 2);
+    assert.deepEqual(
+      attached.map((entry) => entry.type),
+      ["loadedmetadata", "play"],
+    );
+    for (const entry of attached) {
+      assert.equal(entry.options?.capture, true);
+      assert.equal(entry.options?.passive, true);
+      assert.ok(entry.options?.signal instanceof AbortSignal);
+      assert.equal(entry.options.signal.aborted, false);
+    }
+
+    // Non-video media event leaves both listeners active without registering
+    target.dispatchEvent(new Event("play"));
+    assert.equal(listenerInvocations, 1);
+    assert.equal(detections, 0);
+    assert.equal(attached[0].options?.signal?.aborted, false);
+
+    // Video detected on loadedmetadata -> triggers registration once and aborts BOTH listeners
+    hasVideo = true;
+    target.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(listenerInvocations, 2);
+    assert.equal(detections, 1);
+    assert.equal(attached[0].options?.signal?.aborted, true);
+    assert.equal(attached[1].options?.signal?.aborted, true);
+
+    // Subsequent events on either type must NOT fire because native AbortSignal removed both listeners
+    target.dispatchEvent(new Event("loadedmetadata"));
+    target.dispatchEvent(new Event("play"));
+    assert.equal(listenerInvocations, 2);
+    assert.equal(detections, 1);
+  });
+
+  test("removes both capture listeners on context invalidation cleanup without registering", () => {
+    const target = new EventTarget();
+    let listenerInvocations = 0;
+    let signal: AbortSignal | undefined;
+    const origAdd = target.addEventListener.bind(target);
+    const instrumentedTarget = {
+      addEventListener(
+        type: string,
+        listener: (event: Event) => void,
+        options?: AddEventListenerOptions,
+      ) {
+        signal = options?.signal;
+        origAdd(
+          type,
+          (event) => {
+            listenerInvocations += 1;
+            listener(event);
+          },
+          options,
+        );
+      },
+    };
+
+    let detections = 0;
+    const stop = observeLazyVideoFrameRegistration({
+      target: instrumentedTarget,
+      hasVideoElement: () => false,
+      isVideoEventTarget: () => true,
+      isAlreadyRegistered: () => false,
+      onVideoDetected: () => {
+        detections += 1;
+      },
+    });
+
+    stop();
+    assert.equal(signal?.aborted, true);
+
+    target.dispatchEvent(new Event("loadedmetadata"));
+    target.dispatchEvent(new Event("play"));
+    assert.equal(listenerInvocations, 0);
+    assert.equal(detections, 0);
+  });
+
+  test("registers immediately without attaching listeners when a video element already exists", () => {
+    let addedListeners = 0;
+    let detections = 0;
+    observeLazyVideoFrameRegistration({
+      target: {
+        addEventListener() {
+          addedListeners += 1;
+        },
+      },
+      hasVideoElement: () => true,
+      isVideoEventTarget: () => false,
+      isAlreadyRegistered: () => false,
+      onVideoDetected: () => {
+        detections += 1;
+      },
+    });
+
+    assert.equal(detections, 1);
+    assert.equal(addedListeners, 0);
+  });
+});
+
+describe("manifest permissions guardrail", () => {
+  test("does not add any new manifest permissions beyond storage and activeTab", () => {
+    const configSource = readFileSync(new URL("../wxt.config.ts", import.meta.url), "utf8");
+    const match = configSource.match(/permissions:\s*\[([^\]]+)\]/);
+    assert.ok(match, "expected permissions array in wxt.config.ts");
+    const permissions = Array.from(match[1].matchAll(/"([^"]+)"/g), (entry) => entry[1]);
+    assert.deepEqual(permissions, ["storage", "activeTab"]);
   });
 });

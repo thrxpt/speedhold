@@ -120,6 +120,14 @@ describe("stepSpeed", () => {
     assert.equal(stepSpeed(0.5, -1), 1.0);
     assert.equal(stepSpeed(6.0, 1), 5.0);
   });
+
+  test("applies multi-step counts with clamping", () => {
+    assert.equal(stepSpeed(2.0, 1, 3), 3.5);
+    assert.equal(stepSpeed(2.0, 1, 20), 5.0);
+    assert.equal(stepSpeed(4.5, -1, 4), 2.5);
+    assert.equal(stepSpeed(2.0, -1, 10), 1.0);
+    assert.equal(stepSpeed(2.2, 1, 2), 3.2);
+  });
 });
 
 describe("getKeyStepDirection", () => {

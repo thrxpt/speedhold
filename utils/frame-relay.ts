@@ -1,8 +1,10 @@
 import { isHostDisabled, normalizeHost } from "./disabled-hosts";
 import type { Keybind } from "./keybind";
-import type { SpeedStepDirection } from "./speed-step";
+import { LIVE_SPEED_STEP, type SpeedStepDirection, stepSpeed } from "./speed-step";
 
 export const TOP_FRAME_ID = 0;
+export const RELAY_START_DELAY_MS = 35;
+export const SITE_STATUS_CACHE_TTL_MS = 2_000;
 export const DISABLED_BADGE_TEXT = "OFF";
 export const DISABLED_BADGE_BG_COLOR = "#52525b";
 export const DISABLED_BADGE_TEXT_COLOR = "#f4f4f5";
@@ -20,9 +22,14 @@ export interface SiteStatusQueryMessage {
   readonly type: "site-status-query";
 }
 
+export interface VideoFrameRegisterMessage {
+  readonly type: "video-frame-register";
+}
+
 export interface GestureRelayStartMessage {
   readonly type: "gesture-relay-start";
   readonly gestureId: string;
+  readonly elapsedMs?: number;
 }
 
 export interface GestureRelayStepMessage {
@@ -30,6 +37,7 @@ export interface GestureRelayStepMessage {
   readonly targetFrameId: number;
   readonly gestureId: string;
   readonly direction: SpeedStepDirection;
+  readonly steps?: number;
 }
 
 export interface GestureRelayStopMessage {
@@ -41,6 +49,7 @@ export interface GestureRelayStopMessage {
 export type ContentToBackgroundMessage =
   | SiteStatusMessage
   | SiteStatusQueryMessage
+  | VideoFrameRegisterMessage
   | GestureRelayStartMessage
   | GestureRelayStepMessage
   | GestureRelayStopMessage;
@@ -62,12 +71,14 @@ export interface FrameGestureProbeMessage {
 export interface FrameGestureStartMessage {
   readonly type: "frame-gesture-start";
   readonly gestureId: string;
+  readonly elapsedMs?: number;
 }
 
 export interface FrameGestureStepMessage {
   readonly type: "frame-gesture-step";
   readonly gestureId: string;
   readonly direction: SpeedStepDirection;
+  readonly steps?: number;
 }
 
 export interface FrameGestureStopMessage {
@@ -86,6 +97,10 @@ export type BackgroundToFrameMessage =
 export interface SiteStatusQueryResponse {
   readonly frameId: number | null;
   readonly siteStatus: SiteStatus | null;
+}
+
+export interface VideoFrameRegisterResponse {
+  readonly frameId: number | null;
 }
 
 export interface FrameGestureProbeResponse {
@@ -111,6 +126,128 @@ export interface MessageSenderLike {
   readonly frameId?: number;
 }
 
+export interface BackgroundRelayStateOptions {
+  readonly siteStatusCacheTtlMs?: number;
+  readonly now?: () => number;
+}
+
+export interface BackgroundRelayState {
+  getTabSiteStatus(tabId: number): SiteStatus | undefined;
+  setTabSiteStatus(tabId: number, status: SiteStatus): void;
+  clearTabSiteStatus(tabId: number): void;
+  getInFlightTopSiteStatus(tabId: number): Promise<SiteStatus | null> | undefined;
+  setInFlightTopSiteStatus(tabId: number, promise: Promise<SiteStatus | null> | undefined): void;
+  registerVideoFrame(tabId: number, frameId: number): boolean;
+  unregisterVideoFrame(tabId: number, frameId: number): boolean;
+  getVideoFrames(tabId: number, excludeFrameId?: number): number[];
+  hasHydratedVideoFrames(): boolean;
+  hydrateVideoFrames(snapshot: unknown): void;
+  exportVideoFramesSnapshot(): Record<string, number[]>;
+  clearTab(tabId: number): boolean;
+}
+
+export function createBackgroundRelayState(
+  options: BackgroundRelayStateOptions = {},
+): BackgroundRelayState {
+  const ttlMs = options.siteStatusCacheTtlMs ?? SITE_STATUS_CACHE_TTL_MS;
+  const now = options.now ?? (() => Date.now());
+  const tabSiteStatuses = new Map<
+    number,
+    { readonly status: SiteStatus; readonly expiresAt: number }
+  >();
+  const inFlightTopSiteStatuses = new Map<number, Promise<SiteStatus | null>>();
+  const tabVideoFrames = new Map<number, Set<number>>();
+  let hydratedVideoFrames = false;
+
+  return {
+    getTabSiteStatus(tabId) {
+      const entry = tabSiteStatuses.get(tabId);
+      if (!entry) return undefined;
+      if (ttlMs >= 0 && now() >= entry.expiresAt) {
+        tabSiteStatuses.delete(tabId);
+        return undefined;
+      }
+      return entry.status;
+    },
+    setTabSiteStatus(tabId, status) {
+      tabSiteStatuses.set(tabId, { status, expiresAt: now() + ttlMs });
+    },
+    clearTabSiteStatus(tabId) {
+      tabSiteStatuses.delete(tabId);
+      inFlightTopSiteStatuses.delete(tabId);
+    },
+    getInFlightTopSiteStatus: (tabId) => inFlightTopSiteStatuses.get(tabId),
+    setInFlightTopSiteStatus(tabId, promise) {
+      if (promise === undefined) {
+        inFlightTopSiteStatuses.delete(tabId);
+      } else {
+        inFlightTopSiteStatuses.set(tabId, promise);
+      }
+    },
+    registerVideoFrame(tabId, frameId) {
+      let frames = tabVideoFrames.get(tabId);
+      if (!frames) {
+        frames = new Set<number>();
+        tabVideoFrames.set(tabId, frames);
+      }
+      if (frames.has(frameId)) {
+        // Refresh insertion order so most recently active frame is tried first.
+        frames.delete(frameId);
+        frames.add(frameId);
+        return false;
+      }
+      frames.add(frameId);
+      return true;
+    },
+    unregisterVideoFrame(tabId, frameId) {
+      const frames = tabVideoFrames.get(tabId);
+      if (!frames || !frames.delete(frameId)) return false;
+      if (frames.size === 0) tabVideoFrames.delete(tabId);
+      return true;
+    },
+    getVideoFrames(tabId, excludeFrameId) {
+      const frames = tabVideoFrames.get(tabId);
+      if (!frames || frames.size === 0) return [];
+      const result: number[] = [];
+      for (const frameId of frames) {
+        if (frameId !== excludeFrameId) result.push(frameId);
+      }
+      result.reverse();
+      return result;
+    },
+    hasHydratedVideoFrames: () => hydratedVideoFrames,
+    hydrateVideoFrames(snapshot) {
+      hydratedVideoFrames = true;
+      if (!isRecord(snapshot)) return;
+      for (const [rawTabId, rawFrames] of Object.entries(snapshot)) {
+        const tabId = Number(rawTabId);
+        if (!Number.isInteger(tabId) || tabId < 0 || !Array.isArray(rawFrames)) continue;
+        for (const candidate of rawFrames) {
+          if (!isFrameId(candidate)) continue;
+          let frames = tabVideoFrames.get(tabId);
+          if (!frames) {
+            frames = new Set<number>();
+            tabVideoFrames.set(tabId, frames);
+          }
+          frames.add(candidate);
+        }
+      }
+    },
+    exportVideoFramesSnapshot() {
+      const snapshot: Record<string, number[]> = {};
+      for (const [tabId, frames] of tabVideoFrames) {
+        if (frames.size > 0) snapshot[String(tabId)] = Array.from(frames);
+      }
+      return snapshot;
+    },
+    clearTab(tabId) {
+      tabSiteStatuses.delete(tabId);
+      inFlightTopSiteStatuses.delete(tabId);
+      return tabVideoFrames.delete(tabId);
+    },
+  };
+}
+
 export interface BackgroundRelayDeps {
   readonly action?: BadgeActionApi;
   readonly sendToTab: (
@@ -118,6 +255,9 @@ export interface BackgroundRelayDeps {
     message: BackgroundToFrameMessage,
     frameId?: number,
   ) => Promise<unknown>;
+  readonly state?: BackgroundRelayState;
+  readonly onVideoFramesChanged?: (snapshot: Record<string, number[]>) => void;
+  readonly loadVideoFramesSnapshot?: () => Promise<unknown>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -136,6 +276,14 @@ function isSpeedStepDirection(value: unknown): value is SpeedStepDirection {
   return value === 1 || value === -1;
 }
 
+function isOptionalStepCount(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === "number" && Number.isInteger(value) && value > 0);
+}
+
+function isOptionalElapsedMs(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
 export function isSiteStatus(value: unknown): value is SiteStatus {
   return (
     isRecord(value) && typeof value.hostname === "string" && typeof value.disabled === "boolean"
@@ -147,6 +295,10 @@ export function isSiteStatusQueryResponse(value: unknown): value is SiteStatusQu
   const validFrameId = value.frameId === null || isFrameId(value.frameId);
   const validSiteStatus = value.siteStatus === null || isSiteStatus(value.siteStatus);
   return validFrameId && validSiteStatus;
+}
+
+export function isVideoFrameRegisterResponse(value: unknown): value is VideoFrameRegisterResponse {
+  return isRecord(value) && (value.frameId === null || isFrameId(value.frameId));
 }
 
 export function isFrameGestureProbeResponse(value: unknown): value is FrameGestureProbeResponse {
@@ -170,14 +322,16 @@ export function isContentToBackgroundMessage(value: unknown): value is ContentTo
     case "site-status":
       return typeof value.hostname === "string" && typeof value.disabled === "boolean";
     case "site-status-query":
+    case "video-frame-register":
       return true;
     case "gesture-relay-start":
-      return isNonEmptyString(value.gestureId);
+      return isNonEmptyString(value.gestureId) && isOptionalElapsedMs(value.elapsedMs);
     case "gesture-relay-step":
       return (
         isFrameId(value.targetFrameId) &&
         isNonEmptyString(value.gestureId) &&
-        isSpeedStepDirection(value.direction)
+        isSpeedStepDirection(value.direction) &&
+        isOptionalStepCount(value.steps)
       );
     case "gesture-relay-stop":
       return isFrameId(value.targetFrameId) && isNonEmptyString(value.gestureId);
@@ -197,10 +351,15 @@ export function isBackgroundToFrameMessage(value: unknown): value is BackgroundT
     case "frame-gesture-probe":
       return isFrameId(value.originFrameId) && isNonEmptyString(value.gestureId);
     case "frame-gesture-start":
+      return isNonEmptyString(value.gestureId) && isOptionalElapsedMs(value.elapsedMs);
     case "frame-gesture-stop":
       return isNonEmptyString(value.gestureId);
     case "frame-gesture-step":
-      return isNonEmptyString(value.gestureId) && isSpeedStepDirection(value.direction);
+      return (
+        isNonEmptyString(value.gestureId) &&
+        isSpeedStepDirection(value.direction) &&
+        isOptionalStepCount(value.steps)
+      );
     default:
       return false;
   }
@@ -217,8 +376,82 @@ export function isTopFrame(
   }
 }
 
+export function getSameOriginTopHostname(
+  win:
+    | { readonly top?: { readonly location?: { readonly hostname?: string } } | null }
+    | undefined = typeof window === "undefined" ? undefined : window,
+): string | null {
+  if (!win) return null;
+  try {
+    const hostname = win.top?.location?.hostname;
+    return typeof hostname === "string" && hostname.length > 0 ? hostname : null;
+  } catch {
+    return null;
+  }
+}
+
 export function canRelayToOtherFrames(topFrame: boolean, childFrameCount: number): boolean {
   return !topFrame || childFrameCount > 0;
+}
+
+export function shouldReportInitialSiteStatus(topFrame: boolean, disabled: boolean): boolean {
+  return topFrame && disabled;
+}
+
+export function shouldQueryInitialSiteStatus(
+  topFrame: boolean,
+  sameOriginTopHostname: string | null,
+  disabledHosts: readonly string[],
+): boolean {
+  return !topFrame && sameOriginTopHostname === null && disabledHosts.length > 0;
+}
+
+export interface LazyVideoObserverTarget {
+  addEventListener(
+    type: string,
+    listener: (event: Event) => void,
+    options?: AddEventListenerOptions,
+  ): void;
+}
+
+export interface LazyVideoObserverDeps {
+  readonly target: LazyVideoObserverTarget;
+  readonly hasVideoElement: () => boolean;
+  readonly isVideoEventTarget: (event: Event) => boolean;
+  readonly isAlreadyRegistered: () => boolean;
+  readonly onVideoDetected: () => void;
+}
+
+export function observeLazyVideoFrameRegistration(deps: LazyVideoObserverDeps): () => void {
+  if (deps.hasVideoElement()) {
+    deps.onVideoDetected();
+    return () => {};
+  }
+
+  const controller = new AbortController();
+  const onMediaActivity = (event: Event) => {
+    if (deps.isAlreadyRegistered()) {
+      controller.abort();
+      return;
+    }
+    if (deps.isVideoEventTarget(event) || deps.hasVideoElement()) {
+      controller.abort();
+      deps.onVideoDetected();
+    }
+  };
+
+  deps.target.addEventListener("loadedmetadata", onMediaActivity, {
+    capture: true,
+    passive: true,
+    signal: controller.signal,
+  });
+  deps.target.addEventListener("play", onMediaActivity, {
+    capture: true,
+    passive: true,
+    signal: controller.signal,
+  });
+
+  return () => controller.abort();
 }
 
 function invokeBadgeMethod(call: () => Promise<void> | void): Promise<void> {
@@ -272,6 +505,10 @@ export function handleBackgroundMessage(
       if (tabId === undefined || frameId !== TOP_FRAME_ID) {
         return Promise.resolve({ ok: false });
       }
+      deps.state?.setTabSiteStatus(tabId, {
+        hostname: rawMessage.hostname,
+        disabled: rawMessage.disabled,
+      });
       return Promise.all([
         updateSiteBadge(deps.action, tabId, rawMessage.disabled),
         deps.sendToTab(tabId, {
@@ -292,12 +529,60 @@ export function handleBackgroundMessage(
       if (frameId === TOP_FRAME_ID) {
         return Promise.resolve({ frameId, siteStatus: null } satisfies SiteStatusQueryResponse);
       }
-      return deps.sendToTab(tabId, { type: "top-site-status-request" }, TOP_FRAME_ID).then(
-        (response): SiteStatusQueryResponse => ({
+      const cached = deps.state?.getTabSiteStatus(tabId);
+      if (cached !== undefined) {
+        return Promise.resolve({
           frameId,
-          siteStatus: isSiteStatus(response) ? response : null,
+          siteStatus: cached,
+        } satisfies SiteStatusQueryResponse);
+      }
+      const inFlight = deps.state?.getInFlightTopSiteStatus(tabId);
+      if (inFlight) {
+        return inFlight.then(
+          (siteStatus): SiteStatusQueryResponse => ({
+            frameId,
+            siteStatus,
+          }),
+        );
+      }
+      const request = deps
+        .sendToTab(tabId, { type: "top-site-status-request" }, TOP_FRAME_ID)
+        .then((response): SiteStatus | null => {
+          if (!isSiteStatus(response)) return null;
+          deps.state?.setTabSiteStatus(tabId, response);
+          return response;
+        });
+      if (deps.state) {
+        const tracked = request.finally(() => {
+          if (deps.state?.getInFlightTopSiteStatus(tabId) === tracked) {
+            deps.state.setInFlightTopSiteStatus(tabId, undefined);
+          }
+        });
+        deps.state.setInFlightTopSiteStatus(tabId, tracked);
+        return tracked.then(
+          (siteStatus): SiteStatusQueryResponse => ({
+            frameId,
+            siteStatus,
+          }),
+        );
+      }
+      return request.then(
+        (siteStatus): SiteStatusQueryResponse => ({
+          frameId,
+          siteStatus,
         }),
       );
+    }
+
+    case "video-frame-register": {
+      if (tabId === undefined || frameId === undefined) {
+        return Promise.resolve({ frameId: null } satisfies VideoFrameRegisterResponse);
+      }
+      if (deps.state) {
+        const changed = deps.state.registerVideoFrame(tabId, frameId);
+        if (changed) deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+      }
+      return Promise.resolve({ frameId } satisfies VideoFrameRegisterResponse);
     }
 
     case "gesture-relay-start": {
@@ -305,6 +590,54 @@ export function handleBackgroundMessage(
         return Promise.resolve({ started: false } satisfies GestureRelayStartResponse);
       }
       return (async (): Promise<GestureRelayStartResponse> => {
+        const startMessage: FrameGestureStartMessage =
+          rawMessage.elapsedMs !== undefined
+            ? {
+                type: "frame-gesture-start",
+                gestureId: rawMessage.gestureId,
+                elapsedMs: rawMessage.elapsedMs,
+              }
+            : {
+                type: "frame-gesture-start",
+                gestureId: rawMessage.gestureId,
+              };
+
+        if (deps.state) {
+          if (!deps.state.hasHydratedVideoFrames() && deps.loadVideoFramesSnapshot) {
+            try {
+              const snapshot = await deps.loadVideoFramesSnapshot();
+              deps.state.hydrateVideoFrames(snapshot);
+            } catch {
+              deps.state.hydrateVideoFrames(undefined);
+            }
+          }
+
+          const registered = deps.state.getVideoFrames(tabId, frameId);
+          const candidates =
+            frameId !== TOP_FRAME_ID && !registered.includes(TOP_FRAME_ID)
+              ? [...registered, TOP_FRAME_ID]
+              : registered;
+
+          let prunedAny = false;
+          for (const candidateFrameId of candidates) {
+            const startResponse = await deps.sendToTab(tabId, startMessage, candidateFrameId);
+            if (isFrameGestureStartResponse(startResponse) && startResponse.started) {
+              if (prunedAny) {
+                deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+              }
+              return { started: true, targetFrameId: candidateFrameId };
+            }
+            if (startResponse === undefined && candidateFrameId !== TOP_FRAME_ID) {
+              if (deps.state.unregisterVideoFrame(tabId, candidateFrameId)) {
+                prunedAny = true;
+              }
+            }
+          }
+          if (prunedAny) {
+            deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+          }
+        }
+
         const probe = await deps.sendToTab(tabId, {
           type: "frame-gesture-probe",
           originFrameId: frameId,
@@ -313,17 +646,15 @@ export function handleBackgroundMessage(
         if (!isFrameGestureProbeResponse(probe) || probe.frameId === frameId) {
           return { started: false };
         }
-        const startResponse = await deps.sendToTab(
-          tabId,
-          {
-            type: "frame-gesture-start",
-            gestureId: rawMessage.gestureId,
-          },
-          probe.frameId,
-        );
-        return isFrameGestureStartResponse(startResponse) && startResponse.started
-          ? { started: true, targetFrameId: probe.frameId }
-          : { started: false };
+        const startResponse = await deps.sendToTab(tabId, startMessage, probe.frameId);
+        if (isFrameGestureStartResponse(startResponse) && startResponse.started) {
+          if (deps.state) {
+            const changed = deps.state.registerVideoFrame(tabId, probe.frameId);
+            if (changed) deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+          }
+          return { started: true, targetFrameId: probe.frameId };
+        }
+        return { started: false };
       })();
     }
 
@@ -331,16 +662,21 @@ export function handleBackgroundMessage(
       if (tabId === undefined || frameId === undefined || rawMessage.targetFrameId === frameId) {
         return Promise.resolve({ ok: false });
       }
+      const stepMessage: FrameGestureStepMessage =
+        rawMessage.steps !== undefined && rawMessage.steps > 1
+          ? {
+              type: "frame-gesture-step",
+              gestureId: rawMessage.gestureId,
+              direction: rawMessage.direction,
+              steps: rawMessage.steps,
+            }
+          : {
+              type: "frame-gesture-step",
+              gestureId: rawMessage.gestureId,
+              direction: rawMessage.direction,
+            };
       return deps
-        .sendToTab(
-          tabId,
-          {
-            type: "frame-gesture-step",
-            gestureId: rawMessage.gestureId,
-            direction: rawMessage.direction,
-          },
-          rawMessage.targetFrameId,
-        )
+        .sendToTab(tabId, stepMessage, rawMessage.targetFrameId)
         .then(() => ({ ok: true }));
     }
 
@@ -370,6 +706,7 @@ export interface SiteStatusTrackerOptions {
 
 export interface SiteStatusTracker {
   isDisabled(): boolean;
+  isTopStatusSynced(): boolean;
   getOwnSiteStatus(): SiteStatus;
   applyDisabledHosts(hosts: ReadonlySet<string> | readonly string[]): boolean;
   applyTopSiteStatus(status: SiteStatus, options?: { readonly onlyIfUnsynced?: boolean }): boolean;
@@ -382,6 +719,7 @@ export function createSiteStatusTracker(options: SiteStatusTrackerOptions): Site
 
   return {
     isDisabled: () => disabled,
+    isTopStatusSynced: () => options.isTopFrame || syncedTopStatus !== null,
     getOwnSiteStatus: () => ({ hostname: options.ownHostname, disabled }),
     applyDisabledHosts(hosts) {
       if (options.isTopFrame || syncedTopStatus === null) {
@@ -407,6 +745,11 @@ export function createSiteStatusTracker(options: SiteStatusTrackerOptions): Site
 export interface OutgoingGestureRelayDeps {
   readonly send: (message: ContentToBackgroundMessage) => Promise<unknown>;
   readonly createGestureId?: () => string;
+  readonly startDelayMs?: number;
+  readonly scheduleStartDelay?: (cb: () => void, delayMs: number) => () => void;
+  readonly now?: () => number;
+  readonly scheduleStepFlush?: (flush: () => void) => () => void;
+  readonly getInitialSpeed?: () => number;
 }
 
 export interface OutgoingGestureRelay {
@@ -432,8 +775,24 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
   const prefix = Math.random().toString(36).slice(2, 10);
   let sequence = 0;
   const createGestureId = deps.createGestureId ?? (() => `${prefix}-${++sequence}`);
+  const startDelayMs =
+    deps.startDelayMs !== undefined && Number.isFinite(deps.startDelayMs) && deps.startDelayMs > 0
+      ? deps.startDelayMs
+      : 0;
+  const scheduleStartDelay =
+    deps.scheduleStartDelay ??
+    ((cb: () => void, delayMs: number) => {
+      const id = globalThis.setTimeout(cb, delayMs);
+      return () => globalThis.clearTimeout(id);
+    });
+  const now = deps.now ?? (() => performance.now());
 
   let state: OutgoingRelayState = { phase: "idle" };
+  let cancelPendingStartDelay: (() => void) | undefined;
+  let cancelStepFlush: (() => void) | undefined;
+  let pendingStepDelta = 0;
+  let lastSentSpeed: number | undefined;
+  let targetSpeed: number | undefined;
 
   const sendSafe = (message: ContentToBackgroundMessage): Promise<unknown> => {
     try {
@@ -441,6 +800,79 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
     } catch {
       return Promise.resolve(undefined);
     }
+  };
+
+  const resetStepCoalescing = () => {
+    cancelStepFlush?.();
+    cancelStepFlush = undefined;
+    pendingStepDelta = 0;
+    lastSentSpeed = undefined;
+    targetSpeed = undefined;
+  };
+
+  const flushSteps = () => {
+    cancelStepFlush = undefined;
+    if (state.phase !== "active") {
+      pendingStepDelta = 0;
+      return;
+    }
+
+    let direction: SpeedStepDirection;
+    let steps: number;
+
+    if (lastSentSpeed !== undefined && targetSpeed !== undefined) {
+      pendingStepDelta = 0;
+      const diff = Math.round((targetSpeed - lastSentSpeed) * 10) / 10;
+      if (diff === 0) return;
+      direction = diff > 0 ? 1 : -1;
+      steps = Math.max(1, Math.ceil(Math.abs(diff) / LIVE_SPEED_STEP - 1e-9));
+      lastSentSpeed = targetSpeed;
+    } else {
+      const delta = pendingStepDelta;
+      pendingStepDelta = 0;
+      if (delta === 0) return;
+      direction = delta > 0 ? 1 : -1;
+      steps = Math.abs(delta);
+    }
+
+    const message: GestureRelayStepMessage =
+      steps > 1
+        ? {
+            type: "gesture-relay-step",
+            targetFrameId: state.targetFrameId,
+            gestureId: state.gestureId,
+            direction,
+            steps,
+          }
+        : {
+            type: "gesture-relay-step",
+            targetFrameId: state.targetFrameId,
+            gestureId: state.gestureId,
+            direction,
+          };
+
+    void sendSafe(message);
+  };
+
+  const waitStartDelay = (gestureId: string): Promise<number | null> => {
+    const startedAt = now();
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (elapsedMs: number | null) => {
+        if (settled) return;
+        settled = true;
+        cancelPendingStartDelay = undefined;
+        resolve(elapsedMs);
+      };
+      const cancelTimer = scheduleStartDelay(() => {
+        const stillPending = state.phase === "pending" && state.gestureId === gestureId;
+        finish(stillPending ? Math.max(0, Math.round(now() - startedAt)) : null);
+      }, startDelayMs);
+      cancelPendingStartDelay = () => {
+        cancelTimer();
+        finish(null);
+      };
+    });
   };
 
   return {
@@ -453,7 +885,19 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
       const gestureId = createGestureId();
       state = { phase: "pending", gestureId, keybind };
 
-      const response = await sendSafe({ type: "gesture-relay-start", gestureId });
+      let elapsedMs: number | undefined;
+      if (startDelayMs > 0) {
+        const waited = await waitStartDelay(gestureId);
+        if (waited === null) return false;
+        elapsedMs = waited;
+      }
+
+      const startMessage: GestureRelayStartMessage =
+        elapsedMs !== undefined
+          ? { type: "gesture-relay-start", gestureId, elapsedMs }
+          : { type: "gesture-relay-start", gestureId };
+
+      const response = await sendSafe(startMessage);
       const stillPending = state.phase === "pending" && state.gestureId === gestureId;
 
       if (!stillPending) {
@@ -474,6 +918,11 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
           keybind,
           targetFrameId: response.targetFrameId,
         };
+        const initialSpeed = deps.getInitialSpeed?.();
+        if (initialSpeed !== undefined && Number.isFinite(initialSpeed)) {
+          lastSentSpeed = initialSpeed;
+          targetSpeed = initialSpeed;
+        }
         return true;
       }
 
@@ -483,12 +932,31 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
     step(direction) {
       if (state.phase !== "active") return false;
 
-      void sendSafe({
-        type: "gesture-relay-step",
-        targetFrameId: state.targetFrameId,
-        gestureId: state.gestureId,
-        direction,
-      });
+      if (!deps.scheduleStepFlush) {
+        if (lastSentSpeed !== undefined && targetSpeed !== undefined) {
+          const next = stepSpeed(targetSpeed, direction);
+          if (next === targetSpeed) return true;
+          targetSpeed = next;
+          lastSentSpeed = next;
+        }
+        void sendSafe({
+          type: "gesture-relay-step",
+          targetFrameId: state.targetFrameId,
+          gestureId: state.gestureId,
+          direction,
+        });
+        return true;
+      }
+
+      if (targetSpeed !== undefined) {
+        const next = stepSpeed(targetSpeed, direction);
+        if (next === targetSpeed) return true;
+        targetSpeed = next;
+      } else {
+        pendingStepDelta += direction;
+      }
+
+      cancelStepFlush ??= deps.scheduleStepFlush(flushSteps);
       return true;
     },
     stop() {
@@ -496,6 +964,8 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
 
       const stopped = state;
       state = { phase: "idle" };
+      cancelPendingStartDelay?.();
+      resetStepCoalescing();
 
       if (stopped.phase === "active") {
         void sendSafe({
@@ -516,8 +986,8 @@ export interface FrameMessageHandlerDeps {
   readonly onTopSiteStatusUpdated: (status: SiteStatus) => void;
   readonly hasLocalGesture: () => boolean;
   readonly hasResolvedVideo: () => boolean;
-  readonly startRemoteOverride: () => boolean;
-  readonly stepRemoteSpeed: (direction: SpeedStepDirection) => void;
+  readonly startRemoteOverride: (options?: { readonly elapsedMs?: number }) => boolean;
+  readonly stepRemoteSpeed: (direction: SpeedStepDirection, steps?: number) => void;
   readonly stopRemoteOverride: () => void;
 }
 
@@ -584,7 +1054,10 @@ export function createFrameMessageHandler(deps: FrameMessageHandlerDeps): FrameM
             deps.stopRemoteOverride();
           }
 
-          const started = deps.startRemoteOverride();
+          const started =
+            rawMessage.elapsedMs !== undefined
+              ? deps.startRemoteOverride({ elapsedMs: rawMessage.elapsedMs })
+              : deps.startRemoteOverride();
           if (started) {
             activeRemoteGestureId = rawMessage.gestureId;
           }
@@ -596,7 +1069,11 @@ export function createFrameMessageHandler(deps: FrameMessageHandlerDeps): FrameM
 
         case "frame-gesture-step": {
           if (activeRemoteGestureId === rawMessage.gestureId && !deps.isSiteDisabled()) {
-            deps.stepRemoteSpeed(rawMessage.direction);
+            if (rawMessage.steps !== undefined) {
+              deps.stepRemoteSpeed(rawMessage.direction, rawMessage.steps);
+            } else {
+              deps.stepRemoteSpeed(rawMessage.direction);
+            }
           }
           return { handled: false };
         }
