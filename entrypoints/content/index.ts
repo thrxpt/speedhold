@@ -15,17 +15,11 @@ import {
   shouldReportInitialSiteStatus,
   TOP_FRAME_ID,
 } from "@/utils/frame-relay";
+import { createGestureController, type GestureController } from "@/utils/gesture-controller";
 import { createGestureListenerManager } from "@/utils/gesture-listeners";
 import { computeIndicatorPosition, type IndicatorPosition } from "@/utils/indicator-position";
-import {
-  isKeybindKey,
-  isKeybindRelease,
-  type Keybind,
-  matchesKeybind,
-  parseKeybind,
-} from "@/utils/keybind";
+import { parseKeybind } from "@/utils/keybind";
 import { MIN_HOLD_MS, type PlaybackIndicatorState } from "@/utils/playback-override";
-import { createWheelStepper, getKeyStepDirection, stepSpeed } from "@/utils/speed-step";
 import {
   createResolvedRectCache,
   resolveVideo,
@@ -65,13 +59,9 @@ export default defineContentScript({
       });
     };
 
-    let playbackSpeed = initialSettings.playbackSpeed;
     let showIndicator = initialSettings.showIndicator;
-    let activeKeybind = parseKeybind(initialSettings.keybind);
-    let gestureSpeed: number | null = null;
-    const getEffectiveSpeed = () => gestureSpeed ?? playbackSpeed;
-    const wheelStepper = createWheelStepper();
     const indicator = createIndicator(ctx);
+    let gestureController!: GestureController;
 
     const resolvedRectCache = createResolvedRectCache();
     let activeIndicatorState: PlaybackIndicatorState = null;
@@ -102,7 +92,7 @@ export default defineContentScript({
 
       lastIndicatorPosition = next;
       indicator.show({
-        speed: getEffectiveSpeed(),
+        speed: gestureController.getEffectiveSpeed(),
         position: next,
         status: state.status,
       });
@@ -171,7 +161,7 @@ export default defineContentScript({
 
     const override = createPlaybackOverride({
       resolveVideo: () => resolvedRectCache.record(resolveVideoWithRect()),
-      getSpeed: getEffectiveSpeed,
+      getSpeed: () => gestureController.getEffectiveSpeed(),
       onVideo(state) {
         const previousVideo = activeIndicatorState?.video ?? null;
         activeIndicatorState = state;
@@ -184,10 +174,9 @@ export default defineContentScript({
           return;
         }
 
-        // If the tracked video did not change and we already have a position, only update status/speed.
         if (state.video === previousVideo && lastIndicatorPosition !== null) {
           indicator.show({
-            speed: getEffectiveSpeed(),
+            speed: gestureController.getEffectiveSpeed(),
             position: lastIndicatorPosition,
             status: state.status,
           });
@@ -201,72 +190,43 @@ export default defineContentScript({
     const outgoingRelay = createOutgoingGestureRelay({
       send: sendToBackground,
       startDelayMs: RELAY_START_DELAY_MS,
-      getInitialSpeed: () => playbackSpeed,
+      getInitialSpeed: () => gestureController.getPlaybackSpeed(),
       scheduleStepFlush(flush) {
         const rafId = requestAnimationFrame(() => flush());
         return () => cancelAnimationFrame(rafId);
       },
     });
-    let localHeldKeybind: Keybind | undefined;
-    const consumeShortcut = (event: KeyboardEvent) => {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    };
+
     const frameMessages = createFrameMessageHandler({
       isTopFrame: topFrame,
       getFrameId: () => frameId,
       isSiteDisabled: () => siteStatus.isDisabled(),
       getTopSiteStatus: () => siteStatus.getOwnSiteStatus(),
       onTopSiteStatusUpdated(status) {
-        if (siteStatus.applyTopSiteStatus(status)) stopGesture();
+        gestureController.setDisabled(siteStatus.applyTopSiteStatus(status));
       },
-      hasLocalGesture: () => localHeldKeybind !== undefined,
+      hasLocalGesture: () => gestureController.hasLocalHold(),
+      hasActiveToggle: () => gestureController.isToggled(),
       hasResolvedVideo: () => resolveVideo() !== null,
       startRemoteOverride(options) {
-        gestureSpeed = null;
         const holdDelayMs =
           options?.elapsedMs !== undefined
             ? Math.max(0, MIN_HOLD_MS - options.elapsedMs)
             : undefined;
-        return override.start(holdDelayMs !== undefined ? { holdDelayMs } : undefined);
+        return gestureController.startRemoteHold(
+          holdDelayMs !== undefined ? { holdDelayMs } : undefined,
+        );
       },
       stepRemoteSpeed(direction, steps) {
-        gestureSpeed = stepSpeed(getEffectiveSpeed(), direction, steps);
-        indicator.setSpeed(gestureSpeed);
-        override.sync();
+        gestureController.stepRemoteHold(direction, steps);
       },
       stopRemoteOverride() {
-        gestureSpeed = null;
-        override.stop();
+        gestureController.stopRemoteHold();
+      },
+      toggleRemoteOverride(options) {
+        return gestureController.toggleRemote(options);
       },
     });
-    const stopRemoteGesture = () => {
-      if (!frameMessages.hasActiveRemoteGesture()) return;
-      frameMessages.clearRemoteGesture();
-      gestureSpeed = null;
-      override.stop();
-      syncGestureListeners();
-    };
-    const stopLocalAndOutgoingGesture = () => {
-      const hadLocal = localHeldKeybind !== undefined;
-      localHeldKeybind = undefined;
-      wheelStepper.reset();
-      if (hadLocal) {
-        gestureSpeed = null;
-        override.stop();
-      }
-      outgoingRelay.stop();
-      syncGestureListeners();
-    };
-    function stopGesture() {
-      localHeldKeybind = undefined;
-      frameMessages.clearRemoteGesture();
-      gestureSpeed = null;
-      wheelStepper.reset();
-      override.stop();
-      outgoingRelay.stop();
-      syncGestureListeners();
-    }
 
     let siteStatusQueryInFlight = false;
     const querySiteStatus = () => {
@@ -277,11 +237,9 @@ export default defineContentScript({
           if (ctx.isInvalid || !isSiteStatusQueryResponse(response)) return;
           if (response.frameId !== null) frameId = response.frameId;
           if (response.siteStatus !== null) {
-            if (siteStatus.applyTopSiteStatus(response.siteStatus, { onlyIfUnsynced: true })) {
-              stopGesture();
-            } else {
-              syncGestureListeners();
-            }
+            gestureController.setDisabled(
+              siteStatus.applyTopSiteStatus(response.siteStatus, { onlyIfUnsynced: true }),
+            );
           }
         })
         .finally(() => {
@@ -310,123 +268,33 @@ export default defineContentScript({
 
     const gestureListeners = createGestureListenerManager({
       handlers: {
-        onKeyDown(event) {
-          if (siteStatus.isDisabled()) return;
-
-          if (localHeldKeybind !== undefined) {
-            if (isKeybindKey(event, localHeldKeybind)) {
-              consumeShortcut(event);
-              return;
-            }
-
-            const direction = getKeyStepDirection(event.code);
-            if (direction !== 0) {
-              gestureSpeed = stepSpeed(getEffectiveSpeed(), direction);
-              indicator.setSpeed(gestureSpeed);
-              override.sync();
-              consumeShortcut(event);
-            }
-            return;
-          }
-
-          const relayedKeybind = outgoingRelay.getHeldKeybind();
-          if (relayedKeybind !== undefined) {
-            if (outgoingRelay.isActive()) {
-              if (isKeybindKey(event, relayedKeybind)) {
-                consumeShortcut(event);
-                return;
-              }
-
-              const direction = getKeyStepDirection(event.code);
-              if (direction !== 0) {
-                outgoingRelay.step(direction);
-                consumeShortcut(event);
-              }
-            }
-            return;
-          }
-
-          if (
-            !activeKeybind ||
-            event.repeat ||
-            event.isComposing ||
-            !matchesKeybind(event, activeKeybind)
-          )
-            return;
-
-          if (isEditableTarget(event)) return;
-
-          stopRemoteGesture();
-          if (override.start()) {
-            localHeldKeybind = activeKeybind;
-            syncGestureListeners();
-            consumeShortcut(event);
-            return;
-          }
-
-          if (canRelayToOtherFrames(topFrame, window.frames.length)) {
-            const relayStart = outgoingRelay.start(activeKeybind);
-            syncGestureListeners();
-            void relayStart.finally(syncGestureListeners);
-          }
-        },
-        onWheel(event) {
-          if (siteStatus.isDisabled()) return;
-
-          if (localHeldKeybind !== undefined) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-
-            const direction = wheelStepper.consume(event);
-            if (direction !== 0) {
-              gestureSpeed = stepSpeed(getEffectiveSpeed(), direction);
-              indicator.setSpeed(gestureSpeed);
-              override.sync();
-            }
-            return;
-          }
-
-          if (outgoingRelay.isActive()) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-
-            const direction = wheelStepper.consume(event);
-            if (direction !== 0) {
-              outgoingRelay.step(direction);
-            }
-          }
-        },
-        onKeyUp(event) {
-          if (localHeldKeybind && isKeybindRelease(event, localHeldKeybind)) {
-            consumeShortcut(event);
-            stopLocalAndOutgoingGesture();
-            return;
-          }
-
-          const relayedKeybind = outgoingRelay.getHeldKeybind();
-          if (relayedKeybind && isKeybindRelease(event, relayedKeybind)) {
-            if (outgoingRelay.isActive()) consumeShortcut(event);
-            stopLocalAndOutgoingGesture();
-          }
-        },
-        onBlur: stopLocalAndOutgoingGesture,
-        onPageHide: stopGesture,
-        onVisibilityChange() {
-          if (document.hidden) stopGesture();
-        },
+        onKeyDown: (event) => gestureController.onKeyDown(event),
+        onWheel: (event) => gestureController.onWheel(event),
+        onKeyUp: (event) => gestureController.onKeyUp(event),
+        onPointerDown: (event) => gestureController.onPointerDown(event),
+        onBlur: () => gestureController.onBlur(),
+        onPageHide: () => gestureController.onPageHide(),
+        onVisibilityChange: () => gestureController.onVisibilityChange(document.hidden),
       },
     });
 
-    function syncGestureListeners() {
-      gestureListeners.sync({
-        enabled: !siteStatus.isDisabled(),
-        localOrOutgoingActive:
-          localHeldKeybind !== undefined || outgoingRelay.getHeldKeybind() !== undefined,
-        remoteActive: frameMessages.hasActiveRemoteGesture(),
-      });
-    }
-
-    syncGestureListeners();
+    gestureController = createGestureController({
+      initialConfig: {
+        activationMode: initialSettings.activationMode,
+        playbackSpeed: initialSettings.playbackSpeed,
+        keybind: parseKeybind(initialSettings.keybind),
+        disabled: siteStatus.isDisabled(),
+      },
+      override,
+      relay: outgoingRelay,
+      listeners: gestureListeners,
+      canRelayToOtherFrames: () => canRelayToOtherFrames(topFrame, window.frames.length),
+      onSpeedDisplayChange: (speed) => indicator.setSpeed(speed),
+      onStopRemoteHold: () => frameMessages.clearRemoteGesture(),
+      onLocalToggleStarted() {
+        if (!topFrame) void registerVideoFrame();
+      },
+    });
 
     const onRuntimeMessage = (
       message: unknown,
@@ -438,7 +306,11 @@ export default defineContentScript({
         isBackgroundToFrameMessage(message) &&
         message.type === "frame-gesture-probe"
       ) {
-        if (siteStatus.isDisabled() || localHeldKeybind !== undefined || resolveVideo() === null) {
+        if (
+          siteStatus.isDisabled() ||
+          gestureController.hasLocalHold() ||
+          (!gestureController.isToggled() && resolveVideo() === null)
+        ) {
           return;
         }
         void registerVideoFrame().then((resolvedFrameId) => {
@@ -452,7 +324,6 @@ export default defineContentScript({
       }
 
       const result = frameMessages.handleMessage(message);
-      syncGestureListeners();
       if (result.handled) sendResponse(result.response);
     };
     browser.runtime.onMessage.addListener(onRuntimeMessage);
@@ -461,7 +332,7 @@ export default defineContentScript({
         browser.runtime.onMessage.removeListener(onRuntimeMessage);
       } catch {}
       detachIndicatorGeometryObservers();
-      stopGesture();
+      gestureController.stopAll();
       gestureListeners.dispose();
     });
 
@@ -472,19 +343,15 @@ export default defineContentScript({
     } else {
       const sameOriginTopHostname = getSameOriginTopHostname();
       if (sameOriginTopHostname !== null) {
-        if (
+        gestureController.setDisabled(
           siteStatus.applyTopSiteStatus(
             {
               hostname: sameOriginTopHostname,
               disabled: isHostDisabled(initialSettings.disabledHosts, sameOriginTopHostname),
             },
             { onlyIfUnsynced: true },
-          )
-        ) {
-          stopGesture();
-        } else {
-          syncGestureListeners();
-        }
+          ),
+        );
       } else if (
         shouldQueryInitialSiteStatus(topFrame, sameOriginTopHostname, initialSettings.disabledHosts)
       ) {
@@ -507,9 +374,10 @@ export default defineContentScript({
     ctx.onInvalidated(
       watchSettings({
         playbackSpeed(speed) {
-          playbackSpeed = speed;
-          indicator.setSpeed(getEffectiveSpeed());
-          override.sync();
+          gestureController.setPlaybackSpeed(speed);
+        },
+        activationMode(mode) {
+          gestureController.setActivationMode(mode);
         },
         showIndicator(visible) {
           showIndicator = visible;
@@ -517,14 +385,12 @@ export default defineContentScript({
           syncIndicatorVisibility();
         },
         keybind(rawKeybind) {
-          activeKeybind = parseKeybind(rawKeybind);
-          stopGesture();
+          gestureController.setKeybind(parseKeybind(rawKeybind));
         },
         disabledHosts(hosts) {
           const prevDisabled = siteStatus.isDisabled();
           const disabled = siteStatus.applyDisabledHosts(hosts);
-          if (disabled) stopGesture();
-          else syncGestureListeners();
+          gestureController.setDisabled(disabled);
           if (topFrame) {
             if (disabled !== prevDisabled) reportSiteStatus();
           } else if (!siteStatus.isTopStatusSynced() && disabled) {

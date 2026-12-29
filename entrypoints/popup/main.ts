@@ -3,6 +3,7 @@ import "./popup.css";
 import { browser } from "wxt/browser";
 
 import { detectKeybindPlatform } from "@/utils/keybind";
+import { type ActivationMode } from "@/utils/settings-schema";
 import {
   createSpeedNumberFlow,
   formatSpeedNumberData,
@@ -104,10 +105,14 @@ function initPopup(): void {
   );
 
   const keybindBtn = byId<HTMLButtonElement>("keybind-btn");
+  const modeInputs = Array.from(
+    document.querySelectorAll<HTMLInputElement>('input[name="activation-mode"]'),
+  );
   const overlayToggle = byId<HTMLInputElement>("overlay-toggle");
   const siteRow = byId<HTMLDivElement>("site-row");
   const siteHostEl = byId<HTMLSpanElement>("site-host");
   const siteToggle = byId<HTMLInputElement>("site-toggle");
+  const speedStepHintEl = byId<HTMLParagraphElement>("speed-step-hint");
 
   const disabledSitesEl = byId<HTMLDivElement>("disabled-sites");
   const disabledSitesToggle = byId<HTMLButtonElement>("disabled-sites-toggle");
@@ -141,6 +146,7 @@ function initPopup(): void {
   let lastRenderedSpeed = Number.NaN;
   let lastRenderedHydrating = true;
   let lastRenderedKeybindKey = "";
+  let lastRenderedActivationMode: ActivationMode | "" = "";
   let lastRenderedHost: string | null | undefined;
   let recordingListenersAttached = false;
 
@@ -264,6 +270,14 @@ function initPopup(): void {
       keybindBtn.replaceChildren(frag);
     }
 
+    if (state.activationMode !== lastRenderedActivationMode) {
+      lastRenderedActivationMode = state.activationMode;
+      for (const input of modeInputs) {
+        input.checked = input.value === state.activationMode;
+      }
+      speedStepHintEl.textContent = controller.getSpeedStepHint();
+    }
+
     if (overlayToggle.checked !== state.showIndicator) {
       overlayToggle.checked = state.showIndicator;
     }
@@ -349,6 +363,14 @@ function initPopup(): void {
   keybindBtn.addEventListener("click", () => {
     if (controller.toggleRecording()) keybindBtn.blur();
   });
+
+  for (const input of modeInputs) {
+    input.addEventListener("change", () => {
+      if (input.checked && (input.value === "hold" || input.value === "toggle")) {
+        void controller.setActivationMode(input.value);
+      }
+    });
+  }
 
   overlayToggle.addEventListener("change", () => {
     void controller.setShowIndicator(overlayToggle.checked);

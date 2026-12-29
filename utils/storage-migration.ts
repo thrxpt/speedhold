@@ -1,4 +1,17 @@
-import { normalizeDisabledHosts } from "./disabled-hosts";
+import {
+  type ParseResult,
+  parseDisabledHostsSetting,
+  parseKeybindSetting,
+  parsePlaybackSpeedSetting,
+  parseShowIndicatorSetting,
+} from "./settings-schema";
+
+export const LEGACY_RAW_SETTING_KEYS = [
+  "playbackSpeed",
+  "keybind",
+  "showIndicator",
+  "disabledHosts",
+] as const;
 
 export const LEGACY_SETTING_KEYS = {
   playbackSpeed: "local:playbackSpeed",
@@ -28,8 +41,6 @@ export interface SettingsMigrationResult {
   failedKeys: LegacySettingKey[];
 }
 
-export type ParseResult<T> = { ok: true; value: T } | { ok: false };
-
 interface SettingMigrationEntry {
   localKey: LegacySettingKey;
   syncKey: SyncSettingKey;
@@ -39,41 +50,6 @@ interface SettingMigrationEntry {
 export function isStorageQuotaError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   return /QUOTA_BYTES(?:_PER_ITEM)?|QuotaExceededError|quota exceeded/i.test(message);
-}
-
-export function parsePlaybackSpeedSetting(value: unknown): ParseResult<number> {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 1 || value > 5) {
-    return { ok: false };
-  }
-  return { ok: true, value };
-}
-
-export function parseKeybindSetting(value: unknown): ParseResult<string> {
-  if (typeof value !== "string") {
-    return { ok: false };
-  }
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    return { ok: false };
-  }
-  return { ok: true, value: trimmed };
-}
-
-export function parseShowIndicatorSetting(value: unknown): ParseResult<boolean> {
-  if (typeof value !== "boolean") {
-    return { ok: false };
-  }
-  return { ok: true, value };
-}
-
-export function parseDisabledHostsSetting(value: unknown): ParseResult<string[]> {
-  if (
-    !Array.isArray(value) ||
-    !value.every((entry): entry is string => typeof entry === "string")
-  ) {
-    return { ok: false };
-  }
-  return { ok: true, value: normalizeDisabledHosts(value) };
 }
 
 export const SETTING_MIGRATIONS: readonly SettingMigrationEntry[] = [

@@ -1,5 +1,5 @@
 import { DEFAULT_CONFIG } from "@/utils/config";
-import { extractHostFromUrl, normalizeDisabledHosts, normalizeHost } from "@/utils/disabled-hosts";
+import { extractHostFromUrl, normalizeHost } from "@/utils/disabled-hosts";
 import {
   createKeybindRecorder,
   formatKeybindDescription,
@@ -9,25 +9,23 @@ import {
   type KeyEventLike,
   type RecorderResult,
 } from "@/utils/keybind";
+import {
+  type ActivationMode,
+  getResettableDefaultSettings,
+  parseDisabledHostsSetting,
+  resolveScalarSettings,
+  type Settings,
+} from "@/utils/settings-schema";
 import { MAX_SPEED, MIN_SPEED } from "@/utils/speed-step";
+import { SETTING_KEYS } from "@/utils/storage";
 
 import { clampPopupSpeed } from "./speed-digits";
 
-export const POPUP_STORAGE_KEYS = [
-  "playbackSpeed",
-  "keybind",
-  "showIndicator",
-  "disabledHosts",
-] as const;
+export const POPUP_STORAGE_KEYS = SETTING_KEYS;
 
 export const SLIDER_DEBOUNCE_MS = 200;
 
-export interface PopupSettings {
-  playbackSpeed: number;
-  keybind: string;
-  showIndicator: boolean;
-  disabledHosts: string[];
-}
+export type PopupSettings = Settings;
 
 export interface PopupState extends PopupSettings {
   disabledHostsSet: ReadonlySet<string>;
@@ -75,10 +73,12 @@ export interface PopupController {
   isEnabledOnSite(): boolean;
   getKeybindParts(): readonly string[];
   getKeybindTitle(): string;
+  getSpeedStepHint(): string;
   setSpeedFromSlider(value: number): void;
   flushPendingSpeedWrite(): Promise<void>;
   setSpeedImmediate(value: number): Promise<void>;
   adjustSpeed(delta: number): Promise<void>;
+  setActivationMode(mode: ActivationMode): Promise<void>;
   setShowIndicator(value: boolean): Promise<void>;
   resetToDefaults(): Promise<void>;
   toggleCurrentSite(enabled: boolean): Promise<boolean>;
@@ -92,53 +92,15 @@ export interface PopupController {
   destroy(): void;
 }
 
-function parsePlaybackSpeed(value: unknown): number {
-  if (
-    typeof value !== "number" ||
-    !Number.isFinite(value) ||
-    value < MIN_SPEED ||
-    value > MAX_SPEED
-  ) {
-    return DEFAULT_CONFIG.playbackSpeed;
-  }
-  return clampPopupSpeed(value);
-}
-
-function parseKeybind(value: unknown): string {
-  if (typeof value !== "string") return DEFAULT_CONFIG.keybind;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : DEFAULT_CONFIG.keybind;
-}
-
-function parseShowIndicator(value: unknown): boolean {
-  return typeof value === "boolean" ? value : DEFAULT_CONFIG.showIndicator;
-}
-
-function parseDisabledHosts(value: unknown): string[] {
-  if (
-    !Array.isArray(value) ||
-    !value.every((entry): entry is string => typeof entry === "string")
-  ) {
-    return [...DEFAULT_CONFIG.disabledHosts];
-  }
-  return normalizeDisabledHosts(value);
-}
-
 export function parsePopupSettings(raw: Record<string, unknown> | null | undefined): PopupSettings {
-  if (!raw || typeof raw !== "object") {
-    return {
-      playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
-      keybind: DEFAULT_CONFIG.keybind,
-      showIndicator: DEFAULT_CONFIG.showIndicator,
-      disabledHosts: [...DEFAULT_CONFIG.disabledHosts],
-    };
-  }
+  const source = raw && typeof raw === "object" ? raw : null;
+  const scalar = resolveScalarSettings(source);
+  const parsedHosts = parseDisabledHostsSetting(source?.disabledHosts);
 
   return {
-    playbackSpeed: parsePlaybackSpeed(raw.playbackSpeed),
-    keybind: parseKeybind(raw.keybind),
-    showIndicator: parseShowIndicator(raw.showIndicator),
-    disabledHosts: parseDisabledHosts(raw.disabledHosts),
+    ...scalar,
+    playbackSpeed: clampPopupSpeed(scalar.playbackSpeed),
+    disabledHosts: parsedHosts.ok ? parsedHosts.value : [...DEFAULT_CONFIG.disabledHosts],
   };
 }
 
@@ -156,6 +118,7 @@ export function createPopupController(options: PopupControllerOptions): PopupCon
     playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
     keybind: DEFAULT_CONFIG.keybind,
     showIndicator: DEFAULT_CONFIG.showIndicator,
+    activationMode: DEFAULT_CONFIG.activationMode,
     disabledHosts: [...DEFAULT_CONFIG.disabledHosts],
     disabledHostsSet: new Set(DEFAULT_CONFIG.disabledHosts),
     currentHost: null,
@@ -205,8 +168,8 @@ export function createPopupController(options: PopupControllerOptions): PopupCon
       return;
     }
     disabledHostsWriteVersion++;
-    const nextHosts = parseDisabledHosts(changes.disabledHosts?.newValue);
-    applyDisabledHosts(nextHosts);
+    const parsedHosts = parseDisabledHostsSetting(changes.disabledHosts?.newValue);
+    applyDisabledHosts(parsedHosts.ok ? parsedHosts.value : [...DEFAULT_CONFIG.disabledHosts]);
     emit();
   };
 
@@ -226,6 +189,7 @@ export function createPopupController(options: PopupControllerOptions): PopupCon
       state.playbackSpeed = parsed.playbackSpeed;
       state.keybind = parsed.keybind;
       state.showIndicator = parsed.showIndicator;
+      state.activationMode = parsed.activationMode;
       applyDisabledHosts(parsed.disabledHosts);
       state.currentHost = extractHostFromUrl(activeUrl);
       // Emit hydrated values while isHydrating is still true so rolling digits snap without animation
@@ -246,6 +210,11 @@ export function createPopupController(options: PopupControllerOptions): PopupCon
     state.isRecording
       ? "Press a keybind, or Esc to cancel"
       : formatKeybindDescription(state.keybind, platform);
+
+  const getSpeedStepHint = (): string =>
+    state.activationMode === "toggle"
+      ? "Press keybind to toggle speed on or off"
+      : "Hold + ↑/↓ or scroll to adjust speed";
 
   const flushPendingSpeedWrite = async (): Promise<void> => {
     if (speedDebounceTimer !== null) {
@@ -286,6 +255,12 @@ export function createPopupController(options: PopupControllerOptions): PopupCon
     await setSpeedImmediate(nextSpeed);
   };
 
+  const setActivationMode = async (mode: ActivationMode): Promise<void> => {
+    state.activationMode = mode;
+    emit();
+    await safeSetSync({ activationMode: mode });
+  };
+
   const setShowIndicator = async (value: boolean): Promise<void> => {
     state.showIndicator = value;
     emit();
@@ -310,16 +285,14 @@ export function createPopupController(options: PopupControllerOptions): PopupCon
     state.recordingPreviewParts = ["..."];
     clearPendingSpeedTimer();
 
-    state.playbackSpeed = DEFAULT_CONFIG.playbackSpeed;
-    state.keybind = DEFAULT_CONFIG.keybind;
-    state.showIndicator = DEFAULT_CONFIG.showIndicator;
+    const defaults = getResettableDefaultSettings();
+    state.playbackSpeed = defaults.playbackSpeed;
+    state.keybind = defaults.keybind;
+    state.showIndicator = defaults.showIndicator;
+    state.activationMode = defaults.activationMode;
     emit();
 
-    await safeSetSync({
-      playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
-      keybind: DEFAULT_CONFIG.keybind,
-      showIndicator: DEFAULT_CONFIG.showIndicator,
-    });
+    await safeSetSync(defaults);
   };
 
   const updateDisabledHosts = async (nextHosts: string[]): Promise<boolean> => {
@@ -429,10 +402,12 @@ export function createPopupController(options: PopupControllerOptions): PopupCon
     isEnabledOnSite,
     getKeybindParts,
     getKeybindTitle,
+    getSpeedStepHint,
     setSpeedFromSlider,
     flushPendingSpeedWrite,
     setSpeedImmediate,
     adjustSpeed,
+    setActivationMode,
     setShowIndicator,
     resetToDefaults,
     toggleCurrentSite,

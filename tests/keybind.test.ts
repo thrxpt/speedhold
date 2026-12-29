@@ -10,6 +10,7 @@ import {
   isKeybindKey,
   isKeybindRelease,
   isModifierCode,
+  isStandaloneModifierKeybind,
   type Keybind,
   type KeyEventLike,
   matchesKeybind,
@@ -64,6 +65,21 @@ describe("isModifierCode", () => {
     for (const code of ["KeyS", "Space", "Shift", "Control", "", "toString"]) {
       assert.equal(isModifierCode(code), false, `expected ${code} not to be a modifier code`);
     }
+  });
+});
+
+describe("isStandaloneModifierKeybind", () => {
+  test("returns true for standalone modifiers including redundant self-modifier flag", () => {
+    assert.equal(isStandaloneModifierKeybind(parseKeybind("ShiftLeft")!), true);
+    assert.equal(isStandaloneModifierKeybind(parseKeybind("ControlRight")!), true);
+    assert.equal(isStandaloneModifierKeybind(parseKeybind("Shift+ShiftLeft")!), true);
+    assert.equal(isStandaloneModifierKeybind(bind("ShiftLeft", { shift: true })), true);
+  });
+
+  test("returns false for modifier combos and non-modifier keys", () => {
+    assert.equal(isStandaloneModifierKeybind(parseKeybind("Ctrl+ShiftLeft")!), false);
+    assert.equal(isStandaloneModifierKeybind(parseKeybind("Ctrl+KeyS")!), false);
+    assert.equal(isStandaloneModifierKeybind(parseKeybind("KeyS")!), false);
   });
 });
 

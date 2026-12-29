@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  LEGACY_RAW_SETTING_KEYS,
   LEGACY_SETTING_KEYS,
   migrateLocalSettingsToSync,
   type SettingStorageKey,
@@ -79,6 +80,13 @@ function createFakeStorage(options: FakeStorageOptions = {}) {
 }
 
 describe("migrateLocalSettingsToSync", () => {
+  test("freezes LEGACY_RAW_SETTING_KEYS to the four historical setting keys", () => {
+    assert.deepEqual(
+      [...LEGACY_RAW_SETTING_KEYS],
+      ["playbackSpeed", "keybind", "showIndicator", "disabledHosts"],
+    );
+  });
+
   test("migrates all four legacy local settings into empty sync storage and removes local keys", async () => {
     const fake = createFakeStorage({
       initial: {

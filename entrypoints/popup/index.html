@@ -100,6 +100,20 @@
           </div>
 
           <div class="setting-row">
+            <span id="mode-label" class="label">Mode</span>
+            <div class="segmented-control" role="radiogroup" aria-labelledby="mode-label">
+              <label class="segment" title="Speed up while the keybind is held">
+                <input type="radio" name="activation-mode" value="hold" checked />
+                <span>Hold</span>
+              </label>
+              <label class="segment" title="Press keybind to toggle speed on or off">
+                <input type="radio" name="activation-mode" value="toggle" />
+                <span>Toggle</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
             <span class="label">Overlay</span>
             <label class="switch">
               <input id="overlay-toggle" type="checkbox" checked />
@@ -152,7 +166,7 @@
           </div>
         </div>
 
-        <p class="speed-step-hint">Hold + ↑/↓ or scroll to adjust speed</p>
+        <p id="speed-step-hint" class="speed-step-hint">Hold + ↑/↓ or scroll to adjust speed</p>
       </main>
     </div>
     <script type="module" src="./main.ts"></script>
