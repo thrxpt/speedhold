@@ -46,13 +46,19 @@ export interface GestureRelayStopMessage {
   readonly gestureId: string;
 }
 
+export interface GestureRelayToggleMessage {
+  readonly type: "gesture-relay-toggle";
+  readonly gestureId: string;
+}
+
 export type ContentToBackgroundMessage =
   | SiteStatusMessage
   | SiteStatusQueryMessage
   | VideoFrameRegisterMessage
   | GestureRelayStartMessage
   | GestureRelayStepMessage
-  | GestureRelayStopMessage;
+  | GestureRelayStopMessage
+  | GestureRelayToggleMessage;
 
 export interface TopSiteStatusRequestMessage {
   readonly type: "top-site-status-request";
@@ -86,13 +92,20 @@ export interface FrameGestureStopMessage {
   readonly gestureId: string;
 }
 
+export interface FrameGestureToggleMessage {
+  readonly type: "frame-gesture-toggle";
+  readonly gestureId: string;
+  readonly onlyStopIfActive?: boolean;
+}
+
 export type BackgroundToFrameMessage =
   | TopSiteStatusRequestMessage
   | SiteStatusUpdatedMessage
   | FrameGestureProbeMessage
   | FrameGestureStartMessage
   | FrameGestureStepMessage
-  | FrameGestureStopMessage;
+  | FrameGestureStopMessage
+  | FrameGestureToggleMessage;
 
 export interface SiteStatusQueryResponse {
   readonly frameId: number | null;
@@ -114,6 +127,14 @@ export interface FrameGestureStartResponse {
 export type GestureRelayStartResponse =
   | { readonly started: true; readonly targetFrameId: number }
   | { readonly started: false };
+
+export type FrameGestureToggleResponse =
+  | { readonly handled: true; readonly active: boolean }
+  | { readonly handled: false };
+
+export type GestureRelayToggleResponse =
+  | { readonly handled: true; readonly active: boolean; readonly targetFrameId: number }
+  | { readonly handled: false };
 
 export interface BadgeActionApi {
   setBadgeText(details: { tabId: number; text: string }): Promise<void> | void;
@@ -315,6 +336,18 @@ export function isGestureRelayStartResponse(value: unknown): value is GestureRel
   return isFrameId(value.targetFrameId);
 }
 
+export function isFrameGestureToggleResponse(value: unknown): value is FrameGestureToggleResponse {
+  if (!isRecord(value) || typeof value.handled !== "boolean") return false;
+  if (!value.handled) return true;
+  return typeof value.active === "boolean";
+}
+
+export function isGestureRelayToggleResponse(value: unknown): value is GestureRelayToggleResponse {
+  if (!isRecord(value) || typeof value.handled !== "boolean") return false;
+  if (!value.handled) return true;
+  return typeof value.active === "boolean" && isFrameId(value.targetFrameId);
+}
+
 export function isContentToBackgroundMessage(value: unknown): value is ContentToBackgroundMessage {
   if (!isRecord(value) || typeof value.type !== "string") return false;
 
@@ -335,6 +368,8 @@ export function isContentToBackgroundMessage(value: unknown): value is ContentTo
       );
     case "gesture-relay-stop":
       return isFrameId(value.targetFrameId) && isNonEmptyString(value.gestureId);
+    case "gesture-relay-toggle":
+      return isNonEmptyString(value.gestureId);
     default:
       return false;
   }
@@ -359,6 +394,11 @@ export function isBackgroundToFrameMessage(value: unknown): value is BackgroundT
         isNonEmptyString(value.gestureId) &&
         isSpeedStepDirection(value.direction) &&
         isOptionalStepCount(value.steps)
+      );
+    case "frame-gesture-toggle":
+      return (
+        isNonEmptyString(value.gestureId) &&
+        (value.onlyStopIfActive === undefined || typeof value.onlyStopIfActive === "boolean")
       );
     default:
       return false;
@@ -695,6 +735,127 @@ export function handleBackgroundMessage(
         )
         .then(() => ({ ok: true }));
     }
+
+    case "gesture-relay-toggle": {
+      if (tabId === undefined || frameId === undefined) {
+        return Promise.resolve({ handled: false } satisfies GestureRelayToggleResponse);
+      }
+      return (async (): Promise<GestureRelayToggleResponse> => {
+        if (deps.state) {
+          if (!deps.state.hasHydratedVideoFrames() && deps.loadVideoFramesSnapshot) {
+            try {
+              const snapshot = await deps.loadVideoFramesSnapshot();
+              deps.state.hydrateVideoFrames(snapshot);
+            } catch {
+              deps.state.hydrateVideoFrames(undefined);
+            }
+          }
+
+          const registered = deps.state.getVideoFrames(tabId, frameId);
+          const candidates =
+            frameId !== TOP_FRAME_ID && !registered.includes(TOP_FRAME_ID)
+              ? [...registered, TOP_FRAME_ID]
+              : registered;
+
+          let prunedAny = false;
+          let liveCandidates = candidates;
+
+          if (candidates.length > 1) {
+            const stopResults = await Promise.all(
+              candidates.map(async (candidateFrameId) => ({
+                candidateFrameId,
+                response: await deps.sendToTab(
+                  tabId,
+                  {
+                    type: "frame-gesture-toggle",
+                    gestureId: rawMessage.gestureId,
+                    onlyStopIfActive: true,
+                  },
+                  candidateFrameId,
+                ),
+              })),
+            );
+
+            const nextLive: number[] = [];
+            let stoppedFrameId: number | undefined;
+            for (const { candidateFrameId, response } of stopResults) {
+              if (isFrameGestureToggleResponse(response) && response.handled && !response.active) {
+                stoppedFrameId ??= candidateFrameId;
+              }
+              if (response === undefined && candidateFrameId !== TOP_FRAME_ID) {
+                if (deps.state.unregisterVideoFrame(tabId, candidateFrameId)) {
+                  prunedAny = true;
+                }
+              } else {
+                nextLive.push(candidateFrameId);
+              }
+            }
+
+            if (stoppedFrameId !== undefined) {
+              if (prunedAny) {
+                deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+              }
+              return { handled: true, active: false, targetFrameId: stoppedFrameId };
+            }
+
+            liveCandidates = nextLive;
+          }
+
+          for (const candidateFrameId of liveCandidates) {
+            const response = await deps.sendToTab(
+              tabId,
+              { type: "frame-gesture-toggle", gestureId: rawMessage.gestureId },
+              candidateFrameId,
+            );
+            if (isFrameGestureToggleResponse(response) && response.handled) {
+              const registeredChanged = response.active
+                ? deps.state.registerVideoFrame(tabId, candidateFrameId)
+                : false;
+              if (prunedAny || registeredChanged) {
+                deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+              }
+              return { handled: true, active: response.active, targetFrameId: candidateFrameId };
+            }
+            if (response === undefined && candidateFrameId !== TOP_FRAME_ID) {
+              if (deps.state.unregisterVideoFrame(tabId, candidateFrameId)) {
+                prunedAny = true;
+              }
+            }
+          }
+
+          if (prunedAny) {
+            deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+          }
+        }
+
+        const probe = await deps.sendToTab(tabId, {
+          type: "frame-gesture-probe",
+          originFrameId: frameId,
+          gestureId: rawMessage.gestureId,
+        });
+        if (!isFrameGestureProbeResponse(probe) || probe.frameId === frameId) {
+          return { handled: false };
+        }
+
+        const toggleResponse = await deps.sendToTab(
+          tabId,
+          { type: "frame-gesture-toggle", gestureId: rawMessage.gestureId },
+          probe.frameId,
+        );
+        if (isFrameGestureToggleResponse(toggleResponse) && toggleResponse.handled) {
+          if (deps.state) {
+            const changed = deps.state.registerVideoFrame(tabId, probe.frameId);
+            if (changed) deps.onVideoFramesChanged?.(deps.state.exportVideoFramesSnapshot());
+          }
+          return {
+            handled: true,
+            active: toggleResponse.active,
+            targetFrameId: probe.frameId,
+          };
+        }
+        return { handled: false };
+      })();
+    }
   }
 }
 
@@ -759,6 +920,7 @@ export interface OutgoingGestureRelay {
   start(keybind: Keybind): Promise<boolean>;
   step(direction: SpeedStepDirection): boolean;
   stop(): void;
+  toggle(): Promise<boolean>;
 }
 
 type OutgoingRelayState =
@@ -793,6 +955,7 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
   let pendingStepDelta = 0;
   let lastSentSpeed: number | undefined;
   let targetSpeed: number | undefined;
+  let toggleInFlight = false;
 
   const sendSafe = (message: ContentToBackgroundMessage): Promise<unknown> => {
     try {
@@ -975,6 +1138,19 @@ export function createOutgoingGestureRelay(deps: OutgoingGestureRelayDeps): Outg
         });
       }
     },
+    async toggle() {
+      if (toggleInFlight) return false;
+      toggleInFlight = true;
+      try {
+        const response = await sendSafe({
+          type: "gesture-relay-toggle",
+          gestureId: createGestureId(),
+        });
+        return isGestureRelayToggleResponse(response) && response.handled;
+      } finally {
+        toggleInFlight = false;
+      }
+    },
   };
 }
 
@@ -985,10 +1161,14 @@ export interface FrameMessageHandlerDeps {
   readonly getTopSiteStatus: () => SiteStatus;
   readonly onTopSiteStatusUpdated: (status: SiteStatus) => void;
   readonly hasLocalGesture: () => boolean;
+  readonly hasActiveToggle?: () => boolean;
   readonly hasResolvedVideo: () => boolean;
   readonly startRemoteOverride: (options?: { readonly elapsedMs?: number }) => boolean;
   readonly stepRemoteSpeed: (direction: SpeedStepDirection, steps?: number) => void;
   readonly stopRemoteOverride: () => void;
+  readonly toggleRemoteOverride?: (options: {
+    readonly onlyStopIfActive: boolean;
+  }) => FrameGestureToggleResponse;
 }
 
 export type FrameMessageHandleResult =
@@ -1031,7 +1211,7 @@ export function createFrameMessageHandler(deps: FrameMessageHandlerDeps): FrameM
             frameId === rawMessage.originFrameId ||
             deps.isSiteDisabled() ||
             deps.hasLocalGesture() ||
-            !deps.hasResolvedVideo()
+            !((deps.hasActiveToggle?.() ?? false) || deps.hasResolvedVideo())
           ) {
             return { handled: false };
           }
@@ -1084,6 +1264,22 @@ export function createFrameMessageHandler(deps: FrameMessageHandlerDeps): FrameM
             deps.stopRemoteOverride();
           }
           return { handled: false };
+        }
+
+        case "frame-gesture-toggle": {
+          if (deps.isSiteDisabled() || deps.hasLocalGesture()) {
+            return {
+              handled: true,
+              response: { handled: false } satisfies FrameGestureToggleResponse,
+            };
+          }
+          return {
+            handled: true,
+            response:
+              deps.toggleRemoteOverride?.({
+                onlyStopIfActive: rawMessage.onlyStopIfActive === true,
+              }) ?? ({ handled: false } satisfies FrameGestureToggleResponse),
+          };
         }
       }
     },

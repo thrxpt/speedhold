@@ -15,6 +15,13 @@ export type PlaybackIndicatorState = {
   status: PlaybackIndicatorStatus;
 } | null;
 
+export type OverrideSession = "momentary" | "latched";
+
+export interface PlaybackOverrideStartOptions {
+  readonly session?: OverrideSession;
+  readonly holdDelayMs?: number;
+}
+
 export interface PlaybackOverrideDeps {
   resolveVideo: () => HTMLVideoElement | null;
   getSpeed: () => number;
@@ -23,14 +30,24 @@ export interface PlaybackOverrideDeps {
   cancelFrame?: (id: number) => void;
 }
 
-interface ActiveGesture {
+interface ActiveGestureBase {
   phase: "active";
-  initialVideo: HTMLVideoElement;
-  wasPaused: boolean;
   playback: { video: HTMLVideoElement; baseRate: number; rate: number } | null;
   frameId: number | null;
   lastResolveAt: number;
 }
+
+interface MomentaryActiveGesture extends ActiveGestureBase {
+  session: "momentary";
+  initialVideo: HTMLVideoElement;
+  wasPaused: boolean;
+}
+
+interface LatchedActiveGesture extends ActiveGestureBase {
+  session: "latched";
+}
+
+type ActiveGesture = MomentaryActiveGesture | LatchedActiveGesture;
 
 type Gesture = { phase: "pending"; readyAt: number; frameId: number | null } | ActiveGesture;
 
@@ -46,8 +63,6 @@ const BUFFER_MEDIA_EVENTS = [
   "emptied",
   "timeupdate",
 ] as const;
-
-const RESOLVE_MEDIA_EVENTS = ["pause", "ended"] as const;
 
 function getHaveFutureData(): number {
   return typeof HTMLMediaElement !== "undefined" &&
@@ -228,7 +243,16 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     if (!useFrameLoop) scheduleNextHeartbeat(performance.now());
   };
 
-  const onResolveMediaEvent = () => {
+  const onPauseMediaEvent = () => {
+    if (!gesture || gesture.phase !== "active" || gesture.session === "latched") return;
+    resolveDirty = true;
+    if (!useFrameLoop) {
+      evaluate(performance.now());
+      scheduleNextHeartbeat(performance.now());
+    }
+  };
+
+  const onEndedMediaEvent = () => {
     if (!gesture || gesture.phase !== "active") return;
     resolveDirty = true;
     if (!useFrameLoop) {
@@ -244,9 +268,8 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
       for (const eventName of BUFFER_MEDIA_EVENTS) {
         trackedVideo.removeEventListener(eventName, onBufferMediaEvent);
       }
-      for (const eventName of RESOLVE_MEDIA_EVENTS) {
-        trackedVideo.removeEventListener(eventName, onResolveMediaEvent);
-      }
+      trackedVideo.removeEventListener("pause", onPauseMediaEvent);
+      trackedVideo.removeEventListener("ended", onEndedMediaEvent);
     }
     trackedVideo = null;
   };
@@ -261,9 +284,8 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     for (const eventName of BUFFER_MEDIA_EVENTS) {
       video.addEventListener(eventName, onBufferMediaEvent);
     }
-    for (const eventName of RESOLVE_MEDIA_EVENTS) {
-      video.addEventListener(eventName, onResolveMediaEvent);
-    }
+    video.addEventListener("pause", onPauseMediaEvent);
+    video.addEventListener("ended", onEndedMediaEvent);
   };
 
   const isShadowDomVideo = (video: HTMLVideoElement): boolean => {
@@ -332,7 +354,12 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     const pip = typeof document !== "undefined" ? (document.pictureInPictureElement ?? null) : null;
     if (pip && pip !== current) return true;
 
-    if (current.paused || current.ended) return true;
+    if (active.session === "latched") {
+      if (current.ended) return true;
+      if (current.paused) return false;
+    } else if (current.paused || current.ended) {
+      return true;
+    }
 
     // Keep the locked primary video during buffering / dropped-connection stalls instead of
     // hijacking a smaller ad or sidebar video when readyState drops below HAVE_CURRENT_DATA.
@@ -391,6 +418,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
       if (video && deps.getSpeed() > video.playbackRate) {
         gesture = {
           phase: "active",
+          session: "momentary",
           initialVideo: video,
           wasPaused: video.paused,
           playback: null,
@@ -451,8 +479,38 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     if (gesture && requestFrame) gesture.frameId = requestFrame(enforce);
   };
 
-  const start = (options?: { readonly holdDelayMs?: number }) => {
-    if (gesture || !deps.resolveVideo()) return false;
+  const start = (options?: PlaybackOverrideStartOptions) => {
+    const session: OverrideSession = options?.session ?? "momentary";
+    if (gesture) return false;
+
+    const initialVideo = deps.resolveVideo();
+    if (!initialVideo) return false;
+
+    if (session === "latched") {
+      if (deps.getSpeed() <= initialVideo.playbackRate) return false;
+
+      hasReported = false;
+      lastReportedVideo = null;
+      lastReportedStatus = null;
+      resolveDirty = false;
+      domMutatedSinceResolve = false;
+      rateChangeWindowStart = 0;
+      rateChangeBurstCount = 0;
+
+      const now = performance.now();
+      gesture = {
+        phase: "active",
+        session: "latched",
+        playback: null,
+        frameId: requestFrame ? requestFrame(enforce) : null,
+        lastResolveAt: now,
+      };
+
+      attachMutationObserver();
+      applyRate(gesture, initialVideo);
+      if (!useFrameLoop) scheduleNextHeartbeat(now);
+      return true;
+    }
 
     const now = performance.now();
     const holdDelayMs =
@@ -503,7 +561,7 @@ export function createPlaybackOverride(deps: PlaybackOverrideDeps) {
     if (stopped.phase === "pending") return;
 
     applyRate(stopped, null);
-    if (stopped.wasPaused) stopped.initialVideo.pause();
+    if (stopped.session === "momentary" && stopped.wasPaused) stopped.initialVideo.pause();
   };
 
   return { start, stop, sync };

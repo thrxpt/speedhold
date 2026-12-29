@@ -21,7 +21,9 @@ import {
   isContentToBackgroundMessage,
   isFrameGestureProbeResponse,
   isFrameGestureStartResponse,
+  isFrameGestureToggleResponse,
   isGestureRelayStartResponse,
+  isGestureRelayToggleResponse,
   isSiteStatus,
   isSiteStatusQueryResponse,
   isTopFrame,
@@ -84,6 +86,7 @@ describe("frame-relay type guards", () => {
     { type: "gesture-relay-start", gestureId: "g-1" },
     { type: "gesture-relay-step", targetFrameId: 2, gestureId: "g-1", direction: 1 },
     { type: "gesture-relay-stop", targetFrameId: 2, gestureId: "g-1" },
+    { type: "gesture-relay-toggle", gestureId: "g-1" },
   ];
 
   const backgroundMessages: BackgroundToFrameMessage[] = [
@@ -93,6 +96,8 @@ describe("frame-relay type guards", () => {
     { type: "frame-gesture-start", gestureId: "g-1" },
     { type: "frame-gesture-step", gestureId: "g-1", direction: -1 },
     { type: "frame-gesture-stop", gestureId: "g-1" },
+    { type: "frame-gesture-toggle", gestureId: "g-1" },
+    { type: "frame-gesture-toggle", gestureId: "g-1", onlyStopIfActive: true },
   ];
 
   test("keeps content-to-background and background-to-frame protocols disjoint", () => {
@@ -169,6 +174,37 @@ describe("frame-relay type guards", () => {
     assert.equal(isGestureRelayStartResponse({ started: false }), true);
     assert.equal(isGestureRelayStartResponse({ started: true, targetFrameId: 4 }), true);
     assert.equal(isGestureRelayStartResponse({ started: true }), false);
+
+    assert.equal(
+      isContentToBackgroundMessage({ type: "gesture-relay-toggle", gestureId: "" }),
+      false,
+    );
+    assert.equal(
+      isBackgroundToFrameMessage({ type: "frame-gesture-toggle", gestureId: "" }),
+      false,
+    );
+    assert.equal(
+      isBackgroundToFrameMessage({
+        type: "frame-gesture-toggle",
+        gestureId: "g-1",
+        onlyStopIfActive: "yes",
+      }),
+      false,
+    );
+    assert.equal(isFrameGestureToggleResponse({ handled: false }), true);
+    assert.equal(isFrameGestureToggleResponse({ handled: true, active: true }), true);
+    assert.equal(isFrameGestureToggleResponse({ handled: true, active: false }), true);
+    assert.equal(isFrameGestureToggleResponse({ handled: true }), false);
+    assert.equal(isGestureRelayToggleResponse({ handled: false }), true);
+    assert.equal(
+      isGestureRelayToggleResponse({ handled: true, active: true, targetFrameId: 3 }),
+      true,
+    );
+    assert.equal(isGestureRelayToggleResponse({ handled: true, active: true }), false);
+    assert.equal(
+      isGestureRelayToggleResponse({ handled: true, active: "yes", targetFrameId: 3 }),
+      false,
+    );
   });
 });
 
@@ -1475,5 +1511,331 @@ describe("manifest permissions guardrail", () => {
     assert.ok(match, "expected permissions array in wxt.config.ts");
     const permissions = Array.from(match[1].matchAll(/"([^"]+)"/g), (entry) => entry[1]);
     assert.deepEqual(permissions, ["storage", "activeTab"]);
+  });
+});
+
+describe("stateless cross-iframe toggle relay", () => {
+  test("toggles single registered video frame ON then OFF in 1 targeted IPC with 0 broadcasts", async () => {
+    const state = createBackgroundRelayState();
+    const sent: Array<{ tabId: number; message: BackgroundToFrameMessage; frameId?: number }> = [];
+    let frame42Active = false;
+
+    const deps = {
+      state,
+      sendToTab: async (tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        sent.push({ tabId, message, frameId });
+        if (message.type === "frame-gesture-toggle" && frameId === 42) {
+          frame42Active = !frame42Active;
+          return { handled: true, active: frame42Active };
+        }
+        return undefined;
+      },
+    };
+
+    await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 1 }, frameId: 42 },
+      deps,
+    );
+
+    const onResult = await handleBackgroundMessage(
+      { type: "gesture-relay-toggle", gestureId: "t-1" },
+      { tab: { id: 1 }, frameId: TOP_FRAME_ID },
+      deps,
+    );
+    assert.deepEqual(onResult, { handled: true, active: true, targetFrameId: 42 });
+    assert.deepEqual(sent, [
+      {
+        tabId: 1,
+        message: { type: "frame-gesture-toggle", gestureId: "t-1" },
+        frameId: 42,
+      },
+    ]);
+
+    sent.length = 0;
+    const offResult = await handleBackgroundMessage(
+      { type: "gesture-relay-toggle", gestureId: "t-2" },
+      { tab: { id: 1 }, frameId: TOP_FRAME_ID },
+      deps,
+    );
+    assert.deepEqual(offResult, { handled: true, active: false, targetFrameId: 42 });
+    assert.deepEqual(sent, [
+      {
+        tabId: 1,
+        message: { type: "frame-gesture-toggle", gestureId: "t-2" },
+        frameId: 42,
+      },
+    ]);
+  });
+
+  test("split-brain guard stops active frame B via onlyStopIfActive without toggling newer frame C ON", async () => {
+    const state = createBackgroundRelayState();
+    const sent: Array<{ message: BackgroundToFrameMessage; frameId?: number }> = [];
+    let frameBActive = true;
+    let frameCActive = false;
+
+    const deps = {
+      state,
+      sendToTab: async (_tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        sent.push({ message, frameId });
+        if (message.type !== "frame-gesture-toggle") return undefined;
+        if (frameId === 2) {
+          if (frameBActive) {
+            frameBActive = false;
+            return { handled: true, active: false };
+          }
+          if (message.onlyStopIfActive) return { handled: false };
+          frameBActive = true;
+          return { handled: true, active: true };
+        }
+        if (frameId === 3) {
+          if (frameCActive) {
+            frameCActive = false;
+            return { handled: true, active: false };
+          }
+          if (message.onlyStopIfActive) return { handled: false };
+          frameCActive = true;
+          return { handled: true, active: true };
+        }
+        return undefined;
+      },
+    };
+
+    await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 5 }, frameId: 2 },
+      deps,
+    );
+    await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 5 }, frameId: 3 },
+      deps,
+    );
+
+    const res = await handleBackgroundMessage(
+      { type: "gesture-relay-toggle", gestureId: "t-guard" },
+      { tab: { id: 5 }, frameId: TOP_FRAME_ID },
+      deps,
+    );
+    assert.deepEqual(res, { handled: true, active: false, targetFrameId: 2 });
+    assert.equal(frameBActive, false);
+    assert.equal(frameCActive, false);
+    assert.deepEqual(sent, [
+      {
+        message: { type: "frame-gesture-toggle", gestureId: "t-guard", onlyStopIfActive: true },
+        frameId: 3,
+      },
+      {
+        message: { type: "frame-gesture-toggle", gestureId: "t-guard", onlyStopIfActive: true },
+        frameId: 2,
+      },
+    ]);
+  });
+
+  test("falls through to next candidate when first returns handled:false and updates MRU", async () => {
+    const state = createBackgroundRelayState();
+    const sent: Array<{ message: BackgroundToFrameMessage; frameId?: number }> = [];
+
+    const deps = {
+      state,
+      sendToTab: async (_tabId: number, message: BackgroundToFrameMessage, frameId?: number) => {
+        sent.push({ message, frameId });
+        if (message.type !== "frame-gesture-toggle") return undefined;
+        if (message.onlyStopIfActive) return { handled: false };
+        if (frameId === 9) return { handled: false };
+        if (frameId === 4) return { handled: true, active: true };
+        return undefined;
+      },
+    };
+
+    await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 6 }, frameId: 4 },
+      deps,
+    );
+    await handleBackgroundMessage(
+      { type: "video-frame-register" },
+      { tab: { id: 6 }, frameId: 9 },
+      deps,
+    );
+
+    const res = await handleBackgroundMessage(
+      { type: "gesture-relay-toggle", gestureId: "t-fallthrough" },
+      { tab: { id: 6 }, frameId: TOP_FRAME_ID },
+      deps,
+    );
+    assert.deepEqual(res, { handled: true, active: true, targetFrameId: 4 });
+    assert.deepEqual(state.getVideoFrames(6), [4, 9]);
+  });
+
+  test("prunes dead frames, hydrates after SW restart, and falls back to cold probe", async () => {
+    const prunedSnapshots: Array<Record<string, number[]>> = [];
+    const hydratedState = createBackgroundRelayState();
+    const hydratedSent: Array<{ message: BackgroundToFrameMessage; frameId?: number }> = [];
+
+    const hydratedRes = await handleBackgroundMessage(
+      { type: "gesture-relay-toggle", gestureId: "t-hydrated" },
+      { tab: { id: 7 }, frameId: TOP_FRAME_ID },
+      {
+        state: hydratedState,
+        loadVideoFramesSnapshot: async () => ({ "7": [10, 99] }),
+        onVideoFramesChanged: (snapshot) => prunedSnapshots.push(snapshot),
+        sendToTab: async (_tabId, message, frameId) => {
+          hydratedSent.push({ message, frameId });
+          if (message.type !== "frame-gesture-toggle") return undefined;
+          if (frameId === 99) return undefined;
+          if (frameId === 10) {
+            return message.onlyStopIfActive ? { handled: false } : { handled: true, active: true };
+          }
+          return undefined;
+        },
+      },
+    );
+    assert.deepEqual(hydratedRes, { handled: true, active: true, targetFrameId: 10 });
+    assert.deepEqual(hydratedState.getVideoFrames(7), [10]);
+    assert.deepEqual(prunedSnapshots.at(-1), { "7": [10] });
+    assert.equal(
+      hydratedSent.some((entry) => entry.message.type === "frame-gesture-probe"),
+      false,
+    );
+
+    const coldState = createBackgroundRelayState();
+    const coldRes = await handleBackgroundMessage(
+      { type: "gesture-relay-toggle", gestureId: "t-cold" },
+      { tab: { id: 8 }, frameId: TOP_FRAME_ID },
+      {
+        state: coldState,
+        loadVideoFramesSnapshot: async () => undefined,
+        sendToTab: async (_tabId, message, frameId) => {
+          if (message.type === "frame-gesture-probe") return { frameId: 22 };
+          if (message.type === "frame-gesture-toggle" && frameId === 22) {
+            return { handled: true, active: true };
+          }
+          return undefined;
+        },
+      },
+    );
+    assert.deepEqual(coldRes, { handled: true, active: true, targetFrameId: 22 });
+    assert.deepEqual(coldState.getVideoFrames(8), [22]);
+
+    const missingSender = await handleBackgroundMessage(
+      { type: "gesture-relay-toggle", gestureId: "t-none" },
+      {},
+      { sendToTab: async () => undefined },
+    );
+    assert.deepEqual(missingSender, { handled: false });
+  });
+
+  test("OutgoingGestureRelay.toggle sends immediately with 0ms delay, guards concurrent calls, and stays idle", async () => {
+    const sent: ContentToBackgroundMessage[] = [];
+    const deferred = createDeferred<unknown>();
+    let delayScheduled = 0;
+
+    const relay = createOutgoingGestureRelay({
+      createGestureId: () => "t-imm",
+      startDelayMs: 35,
+      scheduleStartDelay() {
+        delayScheduled += 1;
+        return () => {};
+      },
+      send(message) {
+        sent.push(message);
+        return deferred.promise;
+      },
+    });
+
+    const first = relay.toggle();
+    assert.equal(delayScheduled, 0);
+    assert.equal(relay.isActive(), false);
+    assert.equal(relay.isPending(), false);
+    assert.equal(relay.getHeldKeybind(), undefined);
+    assert.deepEqual(sent, [{ type: "gesture-relay-toggle", gestureId: "t-imm" }]);
+
+    assert.equal(await relay.toggle(), false);
+    assert.equal(sent.length, 1);
+
+    deferred.resolve({ handled: true, active: true, targetFrameId: 4 });
+    assert.equal(await first, true);
+    assert.equal(relay.isActive(), false);
+    assert.equal(relay.isPending(), false);
+  });
+
+  test("FrameMessageHandler matches probe on active toggle and dispatches frame-gesture-toggle", () => {
+    let disabled = false;
+    let localGesture = false;
+    let activeToggle = true;
+    const toggleCalls: Array<{ readonly onlyStopIfActive: boolean }> = [];
+
+    const handler = createFrameMessageHandler({
+      isTopFrame: false,
+      getFrameId: () => 5,
+      isSiteDisabled: () => disabled,
+      getTopSiteStatus: () => ({ hostname: "embed.example", disabled }),
+      onTopSiteStatusUpdated: () => {},
+      hasLocalGesture: () => localGesture,
+      hasActiveToggle: () => activeToggle,
+      hasResolvedVideo: () => false,
+      startRemoteOverride: () => false,
+      stepRemoteSpeed: () => {},
+      stopRemoteOverride: () => {},
+      toggleRemoteOverride(options) {
+        toggleCalls.push(options);
+        if (activeToggle) {
+          activeToggle = false;
+          return { handled: true, active: false };
+        }
+        if (options.onlyStopIfActive) return { handled: false };
+        activeToggle = true;
+        return { handled: true, active: true };
+      },
+    });
+
+    assert.deepEqual(
+      handler.handleMessage({ type: "frame-gesture-probe", originFrameId: 0, gestureId: "p-1" }),
+      { handled: true, response: { frameId: 5 } },
+    );
+
+    assert.deepEqual(
+      handler.handleMessage({
+        type: "frame-gesture-toggle",
+        gestureId: "t-1",
+        onlyStopIfActive: true,
+      }),
+      { handled: true, response: { handled: true, active: false } },
+    );
+
+    assert.deepEqual(
+      handler.handleMessage({
+        type: "frame-gesture-toggle",
+        gestureId: "t-2",
+        onlyStopIfActive: true,
+      }),
+      { handled: true, response: { handled: false } },
+    );
+
+    assert.deepEqual(handler.handleMessage({ type: "frame-gesture-toggle", gestureId: "t-3" }), {
+      handled: true,
+      response: { handled: true, active: true },
+    });
+
+    disabled = true;
+    assert.deepEqual(handler.handleMessage({ type: "frame-gesture-toggle", gestureId: "t-4" }), {
+      handled: true,
+      response: { handled: false },
+    });
+    disabled = false;
+
+    localGesture = true;
+    assert.deepEqual(handler.handleMessage({ type: "frame-gesture-toggle", gestureId: "t-5" }), {
+      handled: true,
+      response: { handled: false },
+    });
+    localGesture = false;
+
+    assert.deepEqual(toggleCalls, [
+      { onlyStopIfActive: true },
+      { onlyStopIfActive: true },
+      { onlyStopIfActive: false },
+    ]);
   });
 });

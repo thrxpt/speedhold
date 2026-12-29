@@ -947,4 +947,230 @@ describe("createPlaybackOverride", () => {
       else delete globalEnv.MutationObserver;
     }
   });
+
+  test("latched session activates synchronously with 0ms delay, emits active or buffering, and restores baseRate on stop", () => {
+    const video = createFakeVideo({ playbackRate: 1.25, buffered: [[0, 60]] });
+    const frames = createFrameDriver();
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => video.element,
+      getSpeed: () => 2.5,
+      onVideo: (state) => indicatorCalls.push(state),
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    assert.equal(override.start({ session: "latched" }), true);
+    assert.equal(video.element.playbackRate, 2.5);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
+
+    override.stop();
+    assert.equal(video.element.playbackRate, 1.25);
+    assert.equal(indicatorCalls.at(-1), null);
+
+    const lowBufferVideo = createFakeVideo({ playbackRate: 1.0, buffered: [[0, 1.0]] });
+    const lowBufferIndicators: Array<PlaybackIndicatorState> = [];
+    const lowBufferOverride = createPlaybackOverride({
+      resolveVideo: () => lowBufferVideo.element,
+      getSpeed: () => 3.0,
+      onVideo: (state) => lowBufferIndicators.push(state),
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    assert.equal(lowBufferOverride.start({ session: "latched" }), true);
+    assert.equal(lowBufferVideo.element.playbackRate, 1.0);
+    assert.deepEqual(lowBufferIndicators.at(-1), {
+      video: lowBufferVideo.element,
+      status: "buffering",
+    });
+
+    lowBufferOverride.stop();
+    assert.equal(lowBufferIndicators.at(-1), null);
+  });
+
+  test("latched session returns false with no indicator when target speed does not exceed video playbackRate", () => {
+    for (const [baseRate, speed] of [
+      [2.0, 2.0],
+      [2.5, 2.0],
+    ] as const) {
+      const video = createFakeVideo({ playbackRate: baseRate });
+      const frames = createFrameDriver();
+      const indicatorCalls: Array<PlaybackIndicatorState> = [];
+      const override = createPlaybackOverride({
+        resolveVideo: () => video.element,
+        getSpeed: () => speed,
+        onVideo: (state) => indicatorCalls.push(state),
+        requestFrame: frames.requestFrame,
+        cancelFrame: frames.cancelFrame,
+      });
+
+      assert.equal(override.start({ session: "latched" }), false);
+      assert.equal(video.element.playbackRate, baseRate);
+      assert.equal(indicatorCalls.length, 0);
+    }
+  });
+
+  test("latched session on a paused video applies rate and indicator without calling play or pause", () => {
+    const video = createFakeVideo({ playbackRate: 1.0, paused: true, buffered: [[0, 60]] });
+    const frames = createFrameDriver();
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => video.element,
+      getSpeed: () => 2.0,
+      onVideo: (state) => indicatorCalls.push(state),
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    assert.equal(override.start({ session: "latched" }), true);
+    assert.equal(video.playCalls, 0);
+    assert.equal(video.element.paused, true);
+    assert.equal(video.element.playbackRate, 2.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: video.element, status: "active" });
+
+    override.stop();
+    assert.equal(video.pauseCalls, 0);
+    assert.equal(video.element.paused, true);
+    assert.equal(video.element.playbackRate, 1.0);
+    assert.equal(indicatorCalls.at(-1), null);
+  });
+
+  test("latched session stays locked on a manually paused primary video and re-resolves on ended or disconnect", () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const primaryBase = createFakeVideo({ playbackRate: 1.0, paused: false, buffered: [[0, 60]] });
+    let primaryPaused = false;
+    let primaryEnded = false;
+    let primaryConnected = true;
+    const primary = Object.assign(primaryBase.element, {
+      addEventListener(type: string, fn: () => void) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    }) as unknown as HTMLVideoElement;
+    Object.defineProperties(primary, {
+      paused: { get: () => primaryPaused, configurable: true },
+      ended: { get: () => primaryEnded, configurable: true },
+      isConnected: { get: () => primaryConnected, configurable: true },
+    });
+    const emitPrimary = (type: string) => {
+      for (const fn of listeners.get(type) ?? []) fn();
+    };
+
+    const sidebarBase = createFakeVideo({ playbackRate: 1.0, paused: false, buffered: [[0, 60]] });
+    const sidebar = Object.assign(sidebarBase.element, {
+      isConnected: true,
+      ended: false,
+    }) as unknown as HTMLVideoElement;
+
+    let resolvedTarget: HTMLVideoElement = primary;
+    let resolveCalls = 0;
+    const frames = createFrameDriver();
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => {
+        resolveCalls += 1;
+        return resolvedTarget;
+      },
+      getSpeed: () => 2.0,
+      onVideo: (state) => indicatorCalls.push(state),
+      requestFrame: frames.requestFrame,
+      cancelFrame: frames.cancelFrame,
+    });
+
+    assert.equal(override.start({ session: "latched" }), true);
+    assert.equal(primary.playbackRate, 2.0);
+    const callsAfterStart = resolveCalls;
+
+    resolvedTarget = sidebar;
+    primaryPaused = true;
+    emitPrimary("pause");
+    const baseNow = performance.now();
+    for (let i = 1; i <= 5; i++) {
+      frames.tick(baseNow + i * 600);
+    }
+    assert.equal(resolveCalls, callsAfterStart);
+    assert.equal(primary.playbackRate, 2.0);
+    assert.equal(sidebar.playbackRate, 1.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: primary, status: "active" });
+
+    primaryEnded = true;
+    emitPrimary("ended");
+    frames.tick(baseNow + 3600);
+    assert.equal(resolveCalls, callsAfterStart + 1);
+    assert.equal(primary.playbackRate, 1.0);
+    assert.equal(sidebar.playbackRate, 2.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: sidebar, status: "active" });
+
+    override.stop();
+    assert.equal(sidebar.playbackRate, 1.0);
+
+    primaryPaused = false;
+    primaryEnded = false;
+    primaryConnected = true;
+    resolvedTarget = primary;
+    assert.equal(override.start({ session: "latched" }), true);
+    const callsBeforeDisconnect = resolveCalls;
+
+    resolvedTarget = sidebar;
+    primaryConnected = false;
+    frames.tick(baseNow + 4200);
+    assert.equal(resolveCalls, callsBeforeDisconnect + 1);
+    assert.equal(primary.playbackRate, 1.0);
+    assert.equal(sidebar.playbackRate, 2.0);
+
+    override.stop();
+    assert.equal(sidebar.playbackRate, 1.0);
+  });
+
+  test("latched session handles live sync speed changes, hostile ratechange resets, and cleans up listeners on stop", () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const base = createFakeVideo({ playbackRate: 1.0, buffered: [[0, 60]] });
+    const domVideo = Object.assign(base.element, {
+      isConnected: true,
+      ended: false,
+      addEventListener(type: string, fn: () => void) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        listeners.get(type)?.delete(fn);
+      },
+    }) as unknown as HTMLVideoElement;
+    const emit = (type: string) => {
+      for (const fn of listeners.get(type) ?? []) fn();
+    };
+
+    let speed = 2.0;
+    const indicatorCalls: Array<PlaybackIndicatorState> = [];
+    const override = createPlaybackOverride({
+      resolveVideo: () => domVideo,
+      getSpeed: () => speed,
+      onVideo: (state) => indicatorCalls.push(state),
+    });
+
+    assert.equal(override.start({ session: "latched" }), true);
+    assert.equal(domVideo.playbackRate, 2.0);
+    assert.deepEqual(indicatorCalls.at(-1), { video: domVideo, status: "active" });
+
+    speed = 3.5;
+    override.sync();
+    assert.equal(domVideo.playbackRate, 3.5);
+
+    domVideo.playbackRate = 1.0;
+    emit("ratechange");
+    assert.equal(domVideo.playbackRate, 3.5);
+
+    override.stop();
+    assert.equal(domVideo.playbackRate, 1.0);
+    assert.equal(indicatorCalls.at(-1), null);
+    for (const set of listeners.values()) {
+      assert.equal(set.size, 0);
+    }
+  });
 });

@@ -255,6 +255,17 @@ export function isModifierCode(code: string): boolean {
   return MODIFIER_CODE_INFO.has(code);
 }
 
+export function isStandaloneModifierKeybind(keybind: Keybind): boolean {
+  const normalized = normalizeKeybind(keybind);
+  return (
+    isModifierCode(normalized.code) &&
+    !normalized.ctrl &&
+    !normalized.alt &&
+    !normalized.shift &&
+    !normalized.meta
+  );
+}
+
 export function parseKeybind(raw: string): Keybind | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return null;
