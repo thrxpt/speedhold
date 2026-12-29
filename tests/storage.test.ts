@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { DEFAULT_CONFIG } from "../utils/config";
+import { getResettableDefaultSettings } from "../utils/settings-schema";
 import {
   type BrowserStorageApi,
   commitOptimisticSetting,
@@ -15,7 +16,7 @@ import {
   watchSettings,
   writeSettings,
 } from "../utils/storage";
-import { isStorageQuotaError } from "../utils/storage-migration";
+import { isStorageQuotaError, LEGACY_RAW_SETTING_KEYS } from "../utils/storage-migration";
 
 interface FakeBrowserStorageOptions {
   sync?: Record<string, unknown>;
@@ -191,12 +192,13 @@ async function suppressWarningsAsync<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 describe("readSettings", () => {
-  test("reads all four settings in a single batched sync.get IPC with zero local reads", async () => {
+  test("reads all five settings in a single batched sync.get IPC with zero local reads", async () => {
     const fake = createFakeBrowserStorage({
       sync: {
         playbackSpeed: 3.2,
         keybind: "  Space  ",
         showIndicator: false,
+        activationMode: "toggle",
         disabledHosts: [" YouTube.COM ", "example.com", "youtube.com"],
       },
     });
@@ -210,8 +212,21 @@ describe("readSettings", () => {
       playbackSpeed: 3.2,
       keybind: "Space",
       showIndicator: false,
+      activationMode: "toggle",
       disabledHosts: ["youtube.com", "example.com"],
     });
+  });
+
+  test("preserves valid hold activationMode and falls back to hold when missing", async () => {
+    const holdFake = createFakeBrowserStorage({
+      sync: { activationMode: "hold" },
+    });
+    const missingFake = createFakeBrowserStorage({
+      sync: {},
+    });
+
+    assert.equal((await readSettings(holdFake.api)).activationMode, "hold");
+    assert.equal((await readSettings(missingFake.api)).activationMode, "hold");
   });
 
   test("falls back to DEFAULT_CONFIG for missing or invalid stored values without mutating defaults", async () => {
@@ -220,6 +235,7 @@ describe("readSettings", () => {
         playbackSpeed: 99,
         keybind: "   ",
         showIndicator: "yes",
+        activationMode: "sticky",
         disabledHosts: [123],
       },
     });
@@ -230,6 +246,7 @@ describe("readSettings", () => {
       playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
       keybind: DEFAULT_CONFIG.keybind,
       showIndicator: DEFAULT_CONFIG.showIndicator,
+      activationMode: DEFAULT_CONFIG.activationMode,
       disabledHosts: [] as string[],
     });
 
@@ -249,6 +266,7 @@ describe("readSettings", () => {
       playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
       keybind: DEFAULT_CONFIG.keybind,
       showIndicator: DEFAULT_CONFIG.showIndicator,
+      activationMode: DEFAULT_CONFIG.activationMode,
       disabledHosts: [],
     });
   });
@@ -258,27 +276,24 @@ describe("writeSettings", () => {
   test("batches reset writes into a single sync.set IPC and normalizes disabledHosts", async () => {
     const fake = createFakeBrowserStorage();
 
-    await writeSettings(
-      {
-        playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
-        keybind: DEFAULT_CONFIG.keybind,
-        showIndicator: DEFAULT_CONFIG.showIndicator,
-      },
-      fake.api,
-    );
+    await writeSettings(getResettableDefaultSettings(), fake.api);
 
     assert.equal(fake.calls.syncSet.length, 1);
     assert.deepEqual(fake.calls.syncSet[0], {
       playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
       keybind: DEFAULT_CONFIG.keybind,
       showIndicator: DEFAULT_CONFIG.showIndicator,
+      activationMode: DEFAULT_CONFIG.activationMode,
     });
 
     await writeSettings({}, fake.api);
     assert.equal(fake.calls.syncSet.length, 1);
 
+    await writeSettings({ activationMode: "toggle" }, fake.api);
+    assert.deepEqual(fake.calls.syncSet[1], { activationMode: "toggle" });
+
     await writeSettings({ disabledHosts: [" Example.COM ", "example.com"] }, fake.api);
-    assert.deepEqual(fake.calls.syncSet[1], { disabledHosts: ["example.com"] });
+    assert.deepEqual(fake.calls.syncSet[2], { disabledHosts: ["example.com"] });
   });
 
   test("propagates sync.set quota errors to callers", async () => {
@@ -303,6 +318,7 @@ describe("watchSettings", () => {
         playbackSpeed: (v) => events.push({ key: "playbackSpeed", value: v }),
         keybind: (v) => events.push({ key: "keybind", value: v }),
         showIndicator: (v) => events.push({ key: "showIndicator", value: v }),
+        activationMode: (v) => events.push({ key: "activationMode", value: v }),
         disabledHosts: (v) => events.push({ key: "disabledHosts", value: v }),
       },
       fake.api,
@@ -311,27 +327,51 @@ describe("watchSettings", () => {
     assert.equal(fake.calls.addListener, 1);
     assert.equal(fake.listeners.size, 1);
 
-    // Local changes must be ignored
-    await fake.api.local.set({ playbackSpeed: 4 });
+    await fake.api.local.set({ playbackSpeed: 4, activationMode: "toggle" });
     assert.deepEqual(events, []);
 
-    // Sync changes dispatch to matching callbacks with normalized/fallback values
     await fake.api.sync.set({
       playbackSpeed: 2.5,
+      activationMode: "toggle",
       disabledHosts: [" YouTube.COM "],
     });
     assert.deepEqual(events, [
       { key: "playbackSpeed", value: 2.5 },
+      { key: "activationMode", value: "toggle" },
       { key: "disabledHosts", value: ["youtube.com"] },
     ]);
 
-    // Removed key falls back to default
     events.length = 0;
     await fake.api.sync.remove("keybind");
     assert.deepEqual(events, [{ key: "keybind", value: DEFAULT_CONFIG.keybind }]);
 
-    // Unwatch removes listener idempotently
     unwatch();
+    unwatch();
+    assert.equal(fake.listeners.size, 0);
+    assert.equal(fake.calls.removeListener, 1);
+  });
+
+  test("attaches one listener for activationMode alone and falls back to hold on invalid value or removal", async () => {
+    const fake = createFakeBrowserStorage();
+    const modes: string[] = [];
+
+    const unwatch = watchSettings(
+      {
+        activationMode: (mode) => modes.push(mode),
+      },
+      fake.api,
+    );
+
+    assert.equal(fake.calls.addListener, 1);
+    assert.equal(fake.listeners.size, 1);
+
+    await fake.api.sync.set({ activationMode: "toggle" });
+    await fake.api.sync.set({ activationMode: "invalid" });
+    await fake.api.sync.set({ activationMode: "hold" });
+    await fake.api.sync.remove("activationMode");
+
+    assert.deepEqual(modes, ["toggle", "hold", "hold", "hold"]);
+
     unwatch();
     assert.equal(fake.listeners.size, 0);
     assert.equal(fake.calls.removeListener, 1);
@@ -546,6 +586,27 @@ describe("ensureSettingsMigrated", () => {
     await ensureSettingsMigrated(restarted.api);
     assert.equal(restarted.calls.syncSet.length, 0);
     assert.equal(restarted.calls.syncGet.length, 0);
+  });
+
+  test("reads only the 4 legacy raw keys from local and ignores an unrelated activationMode key", async () => {
+    const fake = createFakeBrowserStorage({
+      local: {
+        activationMode: "toggle",
+      },
+    });
+
+    await ensureSettingsMigrated(fake.api);
+
+    assert.equal(fake.calls.localGet.length, 1);
+    assert.deepEqual(fake.calls.localGet[0], [
+      MIGRATION_DONE_STORAGE_KEY,
+      ...LEGACY_RAW_SETTING_KEYS,
+    ]);
+    assert.equal(fake.calls.syncGet.length, 0);
+    assert.equal(fake.calls.syncSet.length, 0);
+    assert.equal(fake.syncData.has("activationMode"), false);
+    assert.equal(fake.localData.get("activationMode"), "toggle");
+    assert.equal(fake.localData.get(MIGRATION_DONE_STORAGE_KEY), true);
   });
 
   test("retries cleanly after a transient non-quota error", async () => {

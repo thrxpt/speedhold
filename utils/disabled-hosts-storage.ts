@@ -17,8 +17,8 @@ export const DISABLED_HOSTS_CHUNK_BYTE_LIMIT = 7_168;
 /**
  * Total UTF-8 byte budget reserved for disabled hosts across all sync keys,
  * leaving 2 KiB headroom below Chrome's 102,400 B `QUOTA_BYTES` limit for the
- * other small settings (`playbackSpeed`, `keybind`, `showIndicator`) and
- * transient shrink overlap.
+ * other small settings (`playbackSpeed`, `keybind`, `showIndicator`,
+ * `activationMode`) and transient shrink overlap.
  */
 export const DISABLED_HOSTS_TOTAL_BYTE_BUDGET = 100_352;
 

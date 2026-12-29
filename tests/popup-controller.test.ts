@@ -233,11 +233,13 @@ describe("virtual-list", () => {
 describe("parsePopupSettings", () => {
   test("falls back to DEFAULT_CONFIG on null, undefined, or invalid values", () => {
     assert.deepEqual(parsePopupSettings(null), DEFAULT_CONFIG);
+    assert.deepEqual(parsePopupSettings(undefined), DEFAULT_CONFIG);
     assert.deepEqual(
       parsePopupSettings({
         playbackSpeed: 99,
         keybind: "   ",
         showIndicator: "yes",
+        activationMode: "sticky",
         disabledHosts: [123],
       }),
       DEFAULT_CONFIG,
@@ -250,12 +252,14 @@ describe("parsePopupSettings", () => {
         playbackSpeed: 3.5,
         keybind: "  Shift+KeyD  ",
         showIndicator: false,
+        activationMode: "toggle",
         disabledHosts: [" Example.COM ", "example.com", "vimeo.com"],
       }),
       {
         playbackSpeed: 3.5,
         keybind: "Shift+KeyD",
         showIndicator: false,
+        activationMode: "toggle",
         disabledHosts: ["example.com", "vimeo.com"],
       },
     );
@@ -263,12 +267,13 @@ describe("parsePopupSettings", () => {
 });
 
 describe("createPopupController", () => {
-  test("hydrates all 4 settings in 1 batched sync.get call and detects active tab host", async () => {
+  test("hydrates all 5 settings in 1 batched sync.get call and detects active tab host", async () => {
     const fake = createFakePopupStorage({
       initial: {
         playbackSpeed: 3.2,
         keybind: "Alt+KeyF",
         showIndicator: false,
+        activationMode: "toggle",
         disabledHosts: ["Netflix.COM", "vimeo.com"],
       },
       activeUrl: "https://NETFLIX.com/watch/123",
@@ -290,6 +295,8 @@ describe("createPopupController", () => {
     assert.equal(controller.state.playbackSpeed, 3.2);
     assert.equal(controller.state.keybind, "Alt+KeyF");
     assert.equal(controller.state.showIndicator, false);
+    assert.equal(controller.state.activationMode, "toggle");
+    assert.equal(controller.getSpeedStepHint(), "Press keybind to toggle speed on or off");
     assert.deepEqual(controller.state.disabledHosts, ["netflix.com", "vimeo.com"]);
     assert.equal(controller.state.currentHost, "netflix.com");
     assert.equal(controller.isEnabledOnSite(), false);
@@ -318,9 +325,37 @@ describe("createPopupController", () => {
     assert.equal(controller.state.playbackSpeed, DEFAULT_CONFIG.playbackSpeed);
     assert.equal(controller.state.keybind, DEFAULT_CONFIG.keybind);
     assert.equal(controller.state.showIndicator, DEFAULT_CONFIG.showIndicator);
+    assert.equal(controller.state.activationMode, DEFAULT_CONFIG.activationMode);
     assert.deepEqual(controller.state.disabledHosts, []);
     assert.equal(controller.state.currentHost, null);
     assert.equal(controller.state.isHydrating, false);
+  });
+
+  test("updates activationMode, persists it, and switches speed step hint copy", async () => {
+    const fake = createFakePopupStorage();
+    const modes: string[] = [];
+    const controller = createPopupController({
+      platform: "other",
+      storage: fake.port,
+      onStateChange: (state) => {
+        modes.push(state.activationMode);
+      },
+    });
+
+    await controller.hydrate();
+    assert.equal(controller.state.activationMode, "hold");
+    assert.equal(controller.getSpeedStepHint(), "Hold + ↑/↓ or scroll to adjust speed");
+
+    await controller.setActivationMode("toggle");
+    assert.equal(controller.state.activationMode, "toggle");
+    assert.equal(controller.getSpeedStepHint(), "Press keybind to toggle speed on or off");
+    assert.deepEqual(fake.setCalls, [{ activationMode: "toggle" }]);
+
+    await controller.setActivationMode("hold");
+    assert.equal(controller.state.activationMode, "hold");
+    assert.equal(controller.getSpeedStepHint(), "Hold + ↑/↓ or scroll to adjust speed");
+    assert.deepEqual(fake.setCalls, [{ activationMode: "toggle" }, { activationMode: "hold" }]);
+    assert.deepEqual(modes.slice(-2), ["toggle", "hold"]);
   });
 
   test("debounces slider drag writes and flushes immediately on change or destroy", async () => {
@@ -370,7 +405,12 @@ describe("createPopupController", () => {
   });
 
   test("immediate preset, +/- adjust, and reset cancel pending debounced slider writes", async () => {
-    const fake = createFakePopupStorage();
+    const fake = createFakePopupStorage({
+      initial: {
+        activationMode: "toggle",
+        disabledHosts: ["netflix.com"],
+      },
+    });
     const timers = createFakeTimers();
     const controller = createPopupController({
       platform: "other",
@@ -379,6 +419,7 @@ describe("createPopupController", () => {
     });
 
     await controller.hydrate();
+    assert.equal(controller.state.activationMode, "toggle");
 
     controller.setSpeedFromSlider(4.8);
     assert.equal(timers.scheduled.size, 1);
@@ -392,7 +433,6 @@ describe("createPopupController", () => {
     assert.equal(controller.state.playbackSpeed, 3.1);
     assert.deepEqual(fake.setCalls[1], { playbackSpeed: 3.1 });
 
-    // Reset batches all 3 settings into 1 sync.set call
     controller.setSpeedFromSlider(4.2);
     await controller.resetToDefaults();
     assert.equal(timers.scheduled.size, 0);
@@ -401,7 +441,10 @@ describe("createPopupController", () => {
       playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
       keybind: DEFAULT_CONFIG.keybind,
       showIndicator: DEFAULT_CONFIG.showIndicator,
+      activationMode: DEFAULT_CONFIG.activationMode,
     });
+    assert.equal(controller.state.activationMode, DEFAULT_CONFIG.activationMode);
+    assert.deepEqual(controller.state.disabledHosts, ["netflix.com"]);
   });
 
   test("rolls back optimistic site toggle and reenableHost on QUOTA_BYTES_PER_ITEM error", async () => {

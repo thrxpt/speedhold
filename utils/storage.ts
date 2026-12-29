@@ -14,31 +14,29 @@ import {
   type SyncStorageChangeListener,
 } from "./disabled-hosts-storage";
 import {
+  getResettableDefaultSettings,
+  parseDisabledHostsSetting,
+  resolveScalarSetting,
+  resolveScalarSettings,
+  SCALAR_SETTING_KEYS,
+  type ScalarSettingKey,
+  type ScalarSettings,
+  type SettingKey,
+  type Settings,
+} from "./settings-schema";
+import {
   isStorageQuotaError,
+  LEGACY_RAW_SETTING_KEYS,
   type LegacySettingKey,
   migrateLocalSettingsToSync,
-  parseDisabledHostsSetting,
-  parseKeybindSetting,
-  parsePlaybackSpeedSetting,
-  parseShowIndicatorSetting,
   type SettingStorageKey,
   type SettingsStorageAdapter,
 } from "./storage-migration";
 
-export interface Settings {
-  playbackSpeed: number;
-  keybind: string;
-  showIndicator: boolean;
-  disabledHosts: string[];
-}
-
 export type PartialSettings = Partial<Settings>;
-export type SettingKey = keyof Settings;
 
 export const SETTING_KEYS = [
-  "playbackSpeed",
-  "keybind",
-  "showIndicator",
+  ...SCALAR_SETTING_KEYS,
   "disabledHosts",
 ] as const satisfies readonly SettingKey[];
 
@@ -72,12 +70,9 @@ export interface BrowserStorageApi {
   };
 }
 
-export interface SettingsWatchCallbacks {
-  playbackSpeed?: (speed: number) => void;
-  keybind?: (keybind: string) => void;
-  showIndicator?: (showIndicator: boolean) => void;
-  disabledHosts?: (disabledHosts: string[]) => void;
-}
+export type SettingsWatchCallbacks = {
+  [K in SettingKey]?: (value: Settings[K]) => void;
+};
 
 export interface DebouncedWriter<T> {
   schedule(value: T): void;
@@ -141,31 +136,29 @@ function parseExtraChunkCount(value: unknown): number {
 
 export function getDefaultSettings(): Settings {
   return {
-    playbackSpeed: DEFAULT_CONFIG.playbackSpeed,
-    keybind: DEFAULT_CONFIG.keybind,
-    showIndicator: DEFAULT_CONFIG.showIndicator,
+    ...getResettableDefaultSettings(),
     disabledHosts: [...DEFAULT_CONFIG.disabledHosts],
   };
-}
-
-function resolvePlaybackSpeed(raw: unknown): number {
-  const parsed = parsePlaybackSpeedSetting(raw);
-  return parsed.ok ? parsed.value : DEFAULT_CONFIG.playbackSpeed;
-}
-
-function resolveKeybind(raw: unknown): string {
-  const parsed = parseKeybindSetting(raw);
-  return parsed.ok ? parsed.value : DEFAULT_CONFIG.keybind;
-}
-
-function resolveShowIndicator(raw: unknown): boolean {
-  const parsed = parseShowIndicatorSetting(raw);
-  return parsed.ok ? parsed.value : DEFAULT_CONFIG.showIndicator;
 }
 
 function resolveDisabledHosts(raw: unknown): string[] {
   const parsed = parseDisabledHostsSetting(raw);
   return parsed.ok ? parsed.value : [...DEFAULT_CONFIG.disabledHosts];
+}
+
+type ScalarSettingsWatchCallbacks = {
+  [K in ScalarSettingKey]?: (value: ScalarSettings[K]) => void;
+};
+
+function notifyScalarSettingChange<K extends ScalarSettingKey>(
+  callbacks: ScalarSettingsWatchCallbacks,
+  changes: Record<string, StorageChangeLike>,
+  key: K,
+): void {
+  const callback = callbacks[key];
+  if (callback && key in changes) {
+    callback(resolveScalarSetting(key, changes[key].newValue));
+  }
 }
 
 function splitStorageKey(key: SettingStorageKey): { area: "local" | "sync"; rawKey: SettingKey } {
@@ -200,9 +193,7 @@ export async function readSettings(
     }
 
     return {
-      playbackSpeed: resolvePlaybackSpeed(raw.playbackSpeed),
-      keybind: resolveKeybind(raw.keybind),
-      showIndicator: resolveShowIndicator(raw.showIndicator),
+      ...resolveScalarSettings(raw),
       disabledHosts,
     };
   } catch (error) {
@@ -217,18 +208,14 @@ export async function writeSettings(
 ): Promise<void> {
   const payload: Record<string, unknown> = {};
 
-  if (partial.playbackSpeed !== undefined) {
-    payload.playbackSpeed = partial.playbackSpeed;
-  }
-  if (partial.keybind !== undefined) {
-    payload.keybind = partial.keybind;
-  }
-  if (partial.showIndicator !== undefined) {
-    payload.showIndicator = partial.showIndicator;
+  for (const key of SCALAR_SETTING_KEYS) {
+    const value = partial[key];
+    if (value !== undefined) {
+      payload[key] = value;
+    }
   }
 
-  const hasSimpleWrites = Object.keys(payload).length > 0;
-  if (hasSimpleWrites) {
+  if (Object.keys(payload).length > 0) {
     await storageApi.sync.set(payload);
   }
 
@@ -241,11 +228,7 @@ export function watchSettings(
   callbacks: SettingsWatchCallbacks,
   storageApi: BrowserStorageApi = getDefaultStorageApi(),
 ): () => void {
-  const hasAnyCallback =
-    callbacks.playbackSpeed !== undefined ||
-    callbacks.keybind !== undefined ||
-    callbacks.showIndicator !== undefined ||
-    callbacks.disabledHosts !== undefined;
+  const hasAnyCallback = SETTING_KEYS.some((key) => callbacks[key] !== undefined);
   if (!hasAnyCallback) return () => {};
 
   let active = true;
@@ -254,14 +237,8 @@ export function watchSettings(
   const listener: StorageChangeListener = (changes, areaName) => {
     if (areaName !== "sync") return;
 
-    if (callbacks.playbackSpeed && "playbackSpeed" in changes) {
-      callbacks.playbackSpeed(resolvePlaybackSpeed(changes.playbackSpeed.newValue));
-    }
-    if (callbacks.keybind && "keybind" in changes) {
-      callbacks.keybind(resolveKeybind(changes.keybind.newValue));
-    }
-    if (callbacks.showIndicator && "showIndicator" in changes) {
-      callbacks.showIndicator(resolveShowIndicator(changes.showIndicator.newValue));
+    for (const key of SCALAR_SETTING_KEYS) {
+      notifyScalarSettingChange(callbacks, changes, key);
     }
     if (callbacks.disabledHosts) {
       const changedKeys = Object.keys(changes).filter(isDisabledHostsStorageKey);
@@ -373,12 +350,15 @@ export async function commitOptimisticSetting<T>(
 const migrationPromises = new WeakMap<BrowserStorageApi, Promise<void>>();
 
 async function runSettingsMigration(storageApi: BrowserStorageApi): Promise<boolean> {
-  const localData = await storageApi.local.get([MIGRATION_DONE_STORAGE_KEY, ...SETTING_KEYS]);
+  const localData = await storageApi.local.get([
+    MIGRATION_DONE_STORAGE_KEY,
+    ...LEGACY_RAW_SETTING_KEYS,
+  ]);
   if (localData[MIGRATION_DONE_STORAGE_KEY] === true) {
     return true;
   }
 
-  const presentLocalKeys = SETTING_KEYS.filter(
+  const presentLocalKeys = LEGACY_RAW_SETTING_KEYS.filter(
     (key) => localData[key] !== undefined && localData[key] !== null,
   );
   if (presentLocalKeys.length === 0) {
