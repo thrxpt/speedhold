@@ -1,4 +1,4 @@
-# <img src="assets/icon.png" width="32" height="32" align="center" /> SpeedHold
+# SpeedHold
 
 Hold or toggle a hotkey to speed up any video. Release or press it again to restore the previous speed.
 
